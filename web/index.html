@@ -43,7 +43,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
 <body>
 <main>
   <h1>Shield</h1>
-  <p class="lead">How close is an Aave stock loan on Base to liquidation? Stress it against Base pool prices and a price gap, then repay just enough USDC from your own wallet, before the gap hits.</p>
+  <p class="lead">Shield repays part of an Aave stock loan on Base from a USDC reserve you leave in your own vault, when the loan's health factor under stress (each stock at the lower of Aave's price and its Base pool price) falls under your rule's trigger; at least 1 USDC a repay. A Reactive Network timer runs the checks, so this page does not have to be open. Below: check any borrower against Base pool prices and a price gap, or repay by hand.</p>
 
   <section class="card">
     <div class="row">
@@ -91,7 +91,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
 
   <section class="card" id="auto" hidden>
     <h2>Automatic protection</h2>
-    <p class="small dim">Your own Shield vault on Base (<a id="vaultLink" href="#">vault</a>). A Reactive Network timer wakes it every ~17 min over the weekend and about hourly on weekdays; when your health factor is under the trigger it repays your Aave USDC debt from the reserve you leave here. You can stop and take the reserve back at any time.</p>
+    <p class="small dim">Your own Shield vault on Base (<a id="vaultLink" href="#">vault</a>). A Reactive Network timer wakes it about every half hour while the stock market is closed and about hourly on weekdays; when your health factor is under the trigger it repays your Aave USDC debt from the reserve you leave here. You can stop and take the reserve back at any time. Every timer check and every repay is an event on the vault: <a id="eventsLink" href="#">see them on Basescan</a>.</p>
     <ol class="notes" id="steps">
       <li><span id="s1">–</span> <button id="b1" class="ghost" disabled>Allow</button><br><span class="small dim">Lets Aave's own Giver contract repay your debt with USDC someone else pays. It can only add to your position, never take from it.</span></li>
       <li><span id="s2">–</span> <span class="row" style="display:inline-flex"><input id="amt" value="2" size="6" inputmode="decimal"> USDC <button id="b2" class="ghost" disabled>Put in reserve</button></span><br><span class="small dim">Two signatures: allow exactly this amount, then deposit it.</span></li>
@@ -143,6 +143,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
   };
   // ---- automatic protection: one vault per borrower (pilot), filled in after deployment ----
   const GIVER = "0x9e81c2fde4e34cab3ab1667ca3c932dbaed95f08";
+  const MIN_REPAY = 1000000n; // ShieldVault.MIN_REPAY: the vault never repays less than 1 USDC at once
   const VAULTS = { "0x2ab08a231389fd6c1cb368769ae5ba3f999209e4": "0xea7f8aa81de0e6eb798467fd6136c192080308f5" }; // borrower (lowercase) -> ShieldVault address
   const LOCAL_VAULT = LOCAL && new URLSearchParams(location.search).get("vault"); // rehearsal on a fork only
   // the pilot rule: trigger 1.70, target 2.20, 15-min cooldown, no haircut, at most $1.50 a repay, Aero-only repays off; budget $1.50
@@ -588,14 +589,22 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
     const mine = !!(st.account && st.account.toLowerCase() === a.user);
     const busy = st.busy || !!st.pending;
     el("vaultLink").href = "https://basescan.org/address/" + a.vault; el("vaultLink").textContent = a.vault.slice(0, 6) + "…" + a.vault.slice(-4);
+    el("eventsLink").href = "https://basescan.org/address/" + a.vault + "#events";
     el("s1").textContent = a.giver ? "Giver allowed ✓" : "Allow Aave's Giver to repay for you.";
-    el("s2").textContent = a.reserve > 0n ? "Reserve: " + usdc6(a.reserve, true) + " USDC ✓" : "Leave a USDC reserve in your vault.";
-    el("s3").textContent = a.active ? "On ✓ (budget left " + usdc6(a.budget, true) + " USDC" + (a.lastProtect > 0n ? ", last repay " + new Date(Number(a.lastProtect) * 1000).toUTCString().slice(5, 22) + " UTC" : "") + ")" : "Switch the automaton on.";
+    el("s2").textContent = a.reserve >= MIN_REPAY ? "Reserve: " + usdc6(a.reserve, true) + " USDC ✓"
+      : a.reserve > 0n ? "Reserve: " + usdc6(a.reserve, true) + " USDC — under the 1.00 USDC smallest repay, so the vault cannot repay. Top it up." : "Leave a USDC reserve in your vault.";
+    el("s2").classList.toggle("warn", a.reserve > 0n && a.reserve < MIN_REPAY);
+    const lastRepay = a.lastProtect > 0n ? "last repay " + new Date(Number(a.lastProtect) * 1000).toUTCString().slice(5, 22) + " UTC" : "";
+    const lowBudget = a.active && a.budget < MIN_REPAY;
+    el("s3").textContent = !a.active ? "Switch the automaton on."
+      : lowBudget ? "On, but the budget left (" + usdc6(a.budget, true) + " USDC) is under the 1.00 USDC smallest repay: confirm again" + (lastRepay ? " (" + lastRepay + ")." : ".")
+      : "On ✓ (budget left " + usdc6(a.budget, true) + " USDC" + (lastRepay ? ", " + lastRepay : "") + ")";
+    el("s3").classList.toggle("warn", lowBudget);
     const r = a.active ? a.rule : { trigger: RULE.trigger, target: RULE.target, cooldown: RULE.cooldown, maxRepay: RULE.maxRepay };
-    el("ruleText").textContent = (a.active ? "Rule in your vault: " : "Rule: ") + "repay when the health factor is under " + hfText(r.trigger) + ", up to " + hfText(r.target) + "; at most " + usdc6(r.maxRepay) + " USDC a repay, at most one repay every " + (Number(r.cooldown) / 60) + " min" + (a.active ? "." : ", 1.50 USDC in total until you confirm again.") + (a.allowance > 0n ? " Your vault may still take " + usdc6(a.allowance, true) + " USDC you allowed; the next deposit uses it first." : "");
+    el("ruleText").textContent = (a.active ? "Rule in your vault: " : "Rule: ") + "repay when the health factor is under " + hfText(r.trigger) + ", aiming for " + hfText(r.target) + "; at most " + usdc6(r.maxRepay) + " USDC a repay, at most one repay every " + (Number(r.cooldown) / 60) + " min" + (a.active ? "." : ", 1.50 USDC in total until you confirm again.") + (a.allowance > 0n ? " Your vault may still take " + usdc6(a.allowance, true) + " USDC you allowed; the next deposit uses it first." : "");
     el("b1").disabled = !mine || busy || a.giver;
     el("b2").disabled = !mine || busy;
-    el("b3").disabled = !mine || busy || !a.giver || a.reserve === 0n || (a.active && a.budget >= 1000000n);
+    el("b3").disabled = !mine || busy || !a.giver || a.reserve < MIN_REPAY || (a.active && a.budget >= MIN_REPAY);
     el("b3").textContent = a.active ? "Confirm again (1.50 USDC budget)" : "Switch on";
     el("b4").disabled = !mine || busy || (a.reserve === 0n && !a.active);
     if (!mine) status("st-auto", "Connect this borrower's wallet to change the vault.");
