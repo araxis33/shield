@@ -44,6 +44,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
 <main>
   <h1>Shield</h1>
   <p class="lead">Shield repays part of an Aave stock loan on Base from a USDC reserve you leave in your own vault, when the loan's health factor under stress (each stock at the lower of Aave's price and its Base pool price) falls under your rule's trigger; at least 1 USDC a repay. A Reactive Network timer runs the checks, so this page does not have to be open. Below: check any borrower against Base pool prices and a price gap, or repay by hand.</p>
+  <p class="lead">Live on Base now: one borrower's vault (<a href="https://basescan.org/address/0xea7f8aa81de0e6eb798467fd6136c192080308f5#events" target="_blank" rel="noopener">0xea7f…08f5: event log of every timer check and repay</a>). First automatic repay, sent by the Reactive timer with no manual call: 27 Nov 2026 19:42 UTC, 1.31 USDC, health factor 1.56 → 2.20 (<a href="https://basescan.org/tx/0x160387472d3d50201f759b02d0a6166781e3ec6a803f980db2442c252874d453" target="_blank" rel="noopener">transaction</a>). Code and how to run it: <a href="https://github.com/araxis33/shield" target="_blank" rel="noopener">GitHub</a>.</p>
 
   <section class="card">
     <div class="row">
