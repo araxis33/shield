@@ -23,10 +23,14 @@ contract ShieldHub is AbstractReactive {
     address public constant CRON = 0x0000000000000000000000000000000000fffFfF;
     /// @notice Gas for one check on Base: v1 measured 0.34M (nothing to do) to 0.49M (repay through Giver); 4x headroom.
     uint64 public constant CHECK_GAS = 2_000_000;
-    /// @dev keccak256("VaultCreated(address,address,uint256)")
-    uint256 public constant VAULT_CREATED = uint256(keccak256("VaultCreated(address,address,uint256)"));
+    /// @dev Factory: VaultCreated(user indexed, vault indexed, reactBridged, active)
+    uint256 public constant VAULT_CREATED = uint256(keccak256("VaultCreated(address,address,uint256,bool)"));
     /// @dev keccak256("ChecksFunded(address,address,uint256)")
     uint256 public constant CHECKS_FUNDED = uint256(keccak256("ChecksFunded(address,address,uint256)"));
+    /// @dev Vault: switched off / on by its borrower. Stopped vaults are not checked and keep their paid checks.
+    uint256 public constant VAULT_STOPPED = uint256(keccak256("Stopped()"));
+    uint256 public constant VAULT_ACTIVATED =
+        uint256(keccak256("Activated((uint64,uint64,uint32,uint16,uint128,uint128),uint256)"));
 
     uint256 public immutable originChainId; // Base
     address public immutable factory; // ShieldFactory on Base
@@ -44,6 +48,8 @@ contract ShieldHub is AbstractReactive {
     mapping(address vault => uint64) public lastCheckOf;
     address[] public queue; // only vaults with paid checks left
     mapping(address vault => uint256) internal slot; // index in queue + 1; 0 = not queued
+    mapping(address vault => bool) public stopped;
+    mapping(bytes32 logId => bool) internal seen; // factory payments are counted once even if a log is delivered twice
     uint256 public cursor;
 
     event VaultRegistered(address indexed vault, address indexed user, uint256 checks);
@@ -102,9 +108,13 @@ contract ShieldHub is AbstractReactive {
         return queue.length;
     }
 
-    function _credit(address vault, uint256 react) internal {
-        paid[vault] += react;
-        if (slot[vault] == 0 && checksLeft(vault) != 0) {
+    function _credit(address vault, uint256 amount) internal {
+        paid[vault] += amount;
+        _enqueue(vault);
+    }
+
+    function _enqueue(address vault) internal {
+        if (slot[vault] == 0 && !stopped[vault] && checksLeft(vault) != 0) {
             queue.push(vault);
             slot[vault] = queue.length;
         }
@@ -131,18 +141,37 @@ contract ShieldHub is AbstractReactive {
 
     function react(LogRecord calldata log_) external onlySystem {
         if (log_.chainId == originChainId && log_.contractAddress == factory) {
+            bytes32 id = keccak256(abi.encode(log_.txHash, log_.logIndex));
+            if (seen[id]) return;
+            seen[id] = true;
             if (log_.topic0 == VAULT_CREATED) {
                 address vault = address(uint160(log_.topic2));
                 if (vault == address(0) || known[vault]) return;
+                (uint256 react_, bool active) = abi.decode(log_.data, (uint256, bool));
                 known[vault] = true;
                 ++vaultCount;
-                _credit(vault, abi.decode(log_.data, (uint256)));
+                stopped[vault] = !active;
+                SYSTEM.subscribe(originChainId, vault, VAULT_STOPPED, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+                SYSTEM.subscribe(originChainId, vault, VAULT_ACTIVATED, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+                _credit(vault, react_);
                 emit VaultRegistered(vault, address(uint160(log_.topic1)), checksLeft(vault));
             } else if (log_.topic0 == CHECKS_FUNDED) {
                 address vault = address(uint160(log_.topic1));
                 if (!known[vault]) return;
                 _credit(vault, abi.decode(log_.data, (uint256)));
                 emit ChecksAdded(vault, checksLeft(vault));
+            }
+            return;
+        }
+        if (log_.chainId == originChainId && known[log_.contractAddress]) {
+            address vault = log_.contractAddress;
+            if (log_.topic0 == VAULT_STOPPED) {
+                stopped[vault] = true;
+                uint256 s = slot[vault];
+                if (s != 0) _dequeue(s - 1);
+            } else if (log_.topic0 == VAULT_ACTIVATED) {
+                stopped[vault] = false;
+                _enqueue(vault);
             }
             return;
         }
@@ -192,6 +221,6 @@ contract ShieldHub is AbstractReactive {
                 ++i;
             }
         }
-        cursor = i;
+        cursor = i < n ? i : 0;
     }
 }

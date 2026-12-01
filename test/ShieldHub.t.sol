@@ -3,6 +3,7 @@ pragma solidity ^0.8.29;
 
 import {Test} from "forge-std/Test.sol";
 import {ShieldHub} from "../src/ShieldHub.sol";
+import {ShieldVault} from "../src/ShieldVault.sol";
 import {IReactive} from "@reactive/src/interfaces/IReactive.sol";
 import {ISystemContract} from "@reactive/src/interfaces/ISystemContract.sol";
 
@@ -84,29 +85,41 @@ contract ShieldHubTest is Test {
         hub.react(l);
     }
 
+    uint256 txn = 1;
+
     function _created(address user, address vault, uint256 react) internal {
-        _factoryLog(hub.VAULT_CREATED(), uint160(user), uint160(vault), react);
+        _factoryLog(hub.VAULT_CREATED(), uint160(user), uint160(vault), abi.encode(react, true));
     }
 
     function _funded(address vault, uint256 react) internal {
-        _factoryLog(hub.CHECKS_FUNDED(), uint160(vault), uint160(makeAddr("payer")), react);
+        _factoryLog(hub.CHECKS_FUNDED(), uint160(vault), uint160(makeAddr("payer")), abi.encode(react));
     }
 
-    function _factoryLog(uint256 topic0, uint256 t1, uint256 t2, uint256 react) internal {
-        IReactive.LogRecord memory l;
+    function _factoryLog(uint256 topic0, uint256 t1, uint256 t2, bytes memory data) internal returns (IReactive.LogRecord memory l) {
         l.chainId = BASE;
         l.contractAddress = factory;
         l.topic0 = topic0;
         l.topic1 = t1;
         l.topic2 = t2;
-        l.data = abi.encode(react);
+        l.data = data;
+        l.txHash = ++txn;
+        vm.prank(SYSTEM);
+        hub.react(l);
+    }
+
+    function _vaultLog(address vault, uint256 topic0) internal {
+        IReactive.LogRecord memory l;
+        l.chainId = BASE;
+        l.contractAddress = vault;
+        l.topic0 = topic0;
+        l.txHash = ++txn;
         vm.prank(SYSTEM);
         hub.react(l);
     }
 
     function test_subscribesToClockAndFactoryInConstructor() public view {
         assertEq(sys.subs(), 3);
-        assertEq(hub.VAULT_CREATED(), uint256(keccak256("VaultCreated(address,address,uint256)")));
+        assertEq(hub.VAULT_CREATED(), uint256(keccak256("VaultCreated(address,address,uint256,bool)")));
         assertEq(hub.CHECKS_FUNDED(), uint256(keccak256("ChecksFunded(address,address,uint256)")));
     }
 
@@ -118,7 +131,7 @@ contract ShieldHubTest is Test {
         l.contractAddress = makeAddr("fake factory");
         l.topic0 = hub.VAULT_CREATED();
         l.topic2 = uint160(v);
-        l.data = abi.encode(100 ether);
+        l.data = abi.encode(100 ether, true);
         vm.prank(SYSTEM);
         hub.react(l);
         l.chainId = 1;
@@ -285,13 +298,58 @@ contract ShieldHubTest is Test {
         assertEq(sys.req(1).recipient, a, "retried on the next tick");
     }
 
+    function test_topicsMatchTheVaultAndFactoryEvents() public view {
+        assertEq(bytes32(hub.VAULT_STOPPED()), ShieldVault.Stopped.selector);
+        assertEq(bytes32(hub.VAULT_ACTIVATED()), ShieldVault.Activated.selector);
+    }
+
+    function test_sameLogDeliveredTwiceCountsOnce() public {
+        address v = makeAddr("v");
+        _created(makeAddr("u"), v, 1 ether);
+        IReactive.LogRecord memory l = _factoryLog(hub.CHECKS_FUNDED(), uint160(v), uint160(makeAddr("payer")), abi.encode(5 ether));
+        assertEq(hub.checksLeft(v), 12);
+        vm.prank(SYSTEM);
+        hub.react(l);
+        assertEq(hub.checksLeft(v), 12, "replayed payment not counted again");
+    }
+
+    function test_stoppedVaultSkippedKeepsChecks_resumesOnActivate() public {
+        address v = makeAddr("v");
+        _created(makeAddr("u"), v, 5 ether);
+        assertEq(sys.subs(), 5, "hub follows this vault's Stopped / Activated");
+        _vaultLog(v, hub.VAULT_STOPPED());
+        assertTrue(hub.stopped(v));
+        assertEq(hub.queueLength(), 0);
+        _tick();
+        assertEq(sys.reqCount(), 0, "no check, no Base gas while stopped");
+        assertEq(hub.checksLeft(v), 10);
+        _funded(v, 1 ether); // funding a stopped vault does not queue it
+        assertEq(hub.queueLength(), 0);
+        _vaultLog(v, hub.VAULT_ACTIVATED());
+        assertEq(hub.queueLength(), 1);
+        _tick();
+        assertEq(sys.reqCount(), 1);
+        // a stranger's contract emitting Stopped() changes nothing
+        _vaultLog(makeAddr("not a vault"), hub.VAULT_STOPPED());
+        assertEq(hub.queueLength(), 1);
+    }
+
+    function test_vaultCreatedSwitchedOffIsNotChecked() public {
+        address v = makeAddr("v");
+        _factoryLog(hub.VAULT_CREATED(), uint160(makeAddr("u")), uint160(v), abi.encode(5 ether, false));
+        assertTrue(hub.stopped(v));
+        assertEq(hub.queueLength(), 0);
+        _vaultLog(v, hub.VAULT_ACTIVATED());
+        assertEq(hub.queueLength(), 1);
+    }
+
     function test_onlyTheSystemCanReact() public {
         IReactive.LogRecord memory l;
         l.chainId = BASE;
         l.contractAddress = factory;
         l.topic0 = hub.VAULT_CREATED();
         l.topic2 = uint160(makeAddr("v"));
-        l.data = abi.encode(50 ether);
+        l.data = abi.encode(50 ether, true);
         vm.expectRevert();
         hub.react(l);
     }

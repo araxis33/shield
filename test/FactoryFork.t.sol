@@ -107,8 +107,10 @@ contract FactoryForkTest is Test {
         uint256 bridged;
         bool sawBridge;
         for (uint256 i; i < logs.length; ++i) {
-            if (logs[i].emitter == AT && logs[i].topics[0] == keccak256("VaultCreated(address,address,uint256)")) {
-                bridged = abi.decode(logs[i].data, (uint256));
+            if (logs[i].emitter == AT && logs[i].topics[0] == keccak256("VaultCreated(address,address,uint256,bool)")) {
+                bool act;
+                (bridged, act) = abi.decode(logs[i].data, (uint256, bool));
+                assertTrue(act, "event says the vault is on");
                 assertEq(address(uint160(uint256(logs[i].topics[1]))), BORROWER);
                 assertEq(address(uint160(uint256(logs[i].topics[2]))), address(v));
             }

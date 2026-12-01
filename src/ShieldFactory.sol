@@ -39,7 +39,7 @@ contract ShieldFactory {
     uint256 private nonce;
     uint256 private locked = 1;
 
-    event VaultCreated(address indexed user, address indexed vault, uint256 reactBridged);
+    event VaultCreated(address indexed user, address indexed vault, uint256 reactBridged, bool active);
     event ChecksFunded(address indexed vault, address indexed payer, uint256 reactBridged);
 
     error HasVault();
@@ -155,7 +155,7 @@ contract ShieldFactory {
         }
         ShieldVault(payable(vault)).initByFactory(rule, budget, credited);
         uint256 bridged = _buyAndBridge(swapEth, msg.value - checkEth - swapEth, swapData, minReact);
-        emit VaultCreated(msg.sender, vault, bridged);
+        emit VaultCreated(msg.sender, vault, bridged, ShieldVault(payable(vault)).active());
     }
 
     /// @notice Anyone may buy more checks for a vault.
