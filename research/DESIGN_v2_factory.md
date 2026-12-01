@@ -116,3 +116,9 @@ D8. **Page defaults valid:** target <= 3e18, explicit conservative maxAeroRepay,
     before any approval; show overdue checks, checksLeft, callback reserve, exhausted budget/reserve, revoked Giver;
     buttons Check now (protect), Fund checks, Top up, Activate again, Stop, Stop and withdraw.
 Deferred after launch: clones, analytics, migration, custom routers.
+
+## Owner's decision 01.12 (page wording)
+Unauthorized-callback billing (Reactive platform property) is NOT described on the page — it would be misread.
+The page says plainly: automatic checks run while the vault's check reserve (ETH) and paid checks are funded;
+the owner keeps them topped up. The dashboard shows both balances prominently, warns when low (days left),
+and has one-click Top up / Fund checks. Manual Protect always works.
