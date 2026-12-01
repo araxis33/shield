@@ -143,7 +143,8 @@ contract ShieldVault is AbstractCallback {
     uint256 public constant STALE_AFTER = 2 hours;
     uint256 internal constant FEED_GAS = 100_000;
     uint256 internal constant POOL_GAS = 250_000;
-    uint256 internal constant HF_GAS = 400_000;
+    uint256 internal constant HF_GAS = 600_000; // getUserAccountData with 8 collaterals: 441k measured
+    uint256 internal constant MIN_HF_GAS = 100_000; // below this the HF read after a repay is skipped
     uint256 internal constant GIVER_GAS = 700_000; // measured repay path ~0.15M
     uint256 internal constant FINISH_GAS = 120_000; // allowance reset, bookkeeping, event, lock release
 
@@ -353,7 +354,8 @@ contract ShieldVault is AbstractCallback {
         if (amount > budget) amount = budget;
         if (amount < MIN_REPAY) return (Status.NothingToRepay, 0);
 
-        if (gasleft() < GIVER_GAS + HF_GAS + 2 * FINISH_GAS) return (Status.GiverFailed, 0); // not enough gas to finish cleanly
+        // not enough gas to repay and finish cleanly; the HF read after the repay is best effort and not reserved here
+        if (gasleft() < GIVER_GAS + 2 * FINISH_GAS) return (Status.GiverFailed, 0);
         uint256 before = USDC.balanceOf(address(this));
         if (!USDC.approve(address(GIVER), amount)) revert TransferFailedUSDC();
         uint256 repaid;
@@ -373,9 +375,14 @@ contract ShieldVault is AbstractCallback {
         budget -= spent;
         lastProtect = block.timestamp;
         uint256 hfAfter; // 0 = could not be read; never undoes the repay
-        try SPOKE.getUserAccountData{gas: HF_GAS}(USER) returns (ISpoke.UserAccountData memory d) {
-            hfAfter = d.healthFactor;
-        } catch {}
+        uint256 g = gasleft();
+        if (g > FINISH_GAS + MIN_HF_GAS) {
+            g -= FINISH_GAS; // what the event and the lock release still need
+            if (g > HF_GAS) g = HF_GAS;
+            try SPOKE.getUserAccountData{gas: g}(USER) returns (ISpoke.UserAccountData memory d) {
+                hfAfter = d.healthFactor;
+            } catch {}
+        }
         emit Protected(USER, spent, s.stressHF, hfAfter, aeroDriven);
         return (Status.Repaid, spent);
     }

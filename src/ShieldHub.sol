@@ -22,7 +22,7 @@ interface IReserveDeposit {
 contract ShieldHub is AbstractReactive {
     address public constant CRON = 0x0000000000000000000000000000000000fffFfF;
     /// @notice Gas for one check on Base: v1 measured 0.34M (nothing to do) to 0.49M (repay through Giver); 4x headroom.
-    uint64 public constant CHECK_GAS = 2_000_000;
+    uint64 public constant CHECK_GAS = 4_000_000; // 8-stock weekend repay 1.73M measured 01.12, worst case (8 pool stipends) ~3.3M; proxy keeps 130k; billed on gas used
     /// @dev Factory: VaultCreated(user indexed, vault indexed, reactBridged, active)
     uint256 public constant VAULT_CREATED = uint256(keccak256("VaultCreated(address,address,uint256,bool)"));
     /// @dev keccak256("ChecksFunded(address,address,uint256)")
