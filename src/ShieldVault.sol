@@ -5,6 +5,11 @@ import {AbstractCallback} from "@reactive/src/base/AbstractCallback.sol";
 import {IPayable} from "@reactive/src/interfaces/IPayable.sol";
 import {MulDiv} from "./lib/MulDiv.sol";
 
+/// @dev Reactive callback proxy: credits a callback contract's reserve (clears its debt first).
+interface ICallbackProxy {
+    function depositTo(address callbackContract) external payable;
+}
+
 interface ISpoke {
     struct Reserve {
         address underlying;
@@ -148,6 +153,7 @@ contract ShieldVault is AbstractCallback {
     IERC20 public immutable USDC;
     ISugarHelper public immutable SUGAR;
     address public immutable USER; // the one seat
+    address public immutable FACTORY; // the deployer; may call initByFactory once
     uint256 public immutable FEED_RESERVE; // stock whose feed tells open / closed / fault
     uint128 public immutable MIN_POOL_LIQUIDITY; // in-range liquidity below this: pool ignored, Aave price only
 
@@ -161,6 +167,7 @@ contract ShieldVault is AbstractCallback {
     bool public active;
     Rule public rule;
     uint256 private locked = 1;
+    bool public initialized;
 
     event Deposited(uint256 amount);
     event Withdrawn(uint256 amount);
@@ -177,6 +184,7 @@ contract ShieldVault is AbstractCallback {
     error Reentrancy();
     error BadPool(uint256 reserveId);
     error Insufficient();
+    error NotFactory();
 
     modifier onlyUser() {
         if (msg.sender != USER) revert NotUser();
@@ -214,6 +222,7 @@ contract ShieldVault is AbstractCallback {
         USER = user_;
         FEED_RESERVE = feedReserve_;
         MIN_POOL_LIQUIDITY = minPoolLiquidity_;
+        FACTORY = msg.sender;
         if (minPoolLiquidity_ == 0 && pools_.length != 0) revert BadPool(0);
         if (spoke_.getReserve(USDC_RESERVE).underlying != address(usdc_) || spoke_.getReserve(USDC_RESERVE).decimals != 6) {
             revert BadPool(USDC_RESERVE);
@@ -233,6 +242,28 @@ contract ShieldVault is AbstractCallback {
             usdc0[p] = u0;
             stockDec[p] = res.decimals;
         }
+        if (msg.value != 0) ICallbackProxy(callbackProxy_).depositTo{value: msg.value}(address(this));
+    }
+
+    // ------------------------------------------------------------------ factory, once
+
+    /// @notice Called once by the factory right after it moved `credit_` USDC of the borrower here.
+    ///         Credits it to the reserve and, if `r.triggerHF != 0`, switches the automaton on with the borrower's rule.
+    function initByFactory(Rule calldata r, uint256 budget_, uint256 credit_) external nonReentrant {
+        if (msg.sender != FACTORY) revert NotFactory();
+        if (initialized) revert NotFactory();
+        initialized = true;
+        if (USDC.balanceOf(address(this)) < reserve + credit_) revert Insufficient();
+        if (credit_ != 0) {
+            reserve += credit_;
+            emit Deposited(credit_);
+        }
+        if (r.triggerHF != 0) _activate(r, budget_);
+    }
+
+    /// @notice Anyone may add ETH to this vault's callback reserve (pays the Base gas of timer checks).
+    function topUpChecks() external payable {
+        ICallbackProxy(address(_SERVICE_PROVIDER)).depositTo{value: msg.value}(address(this));
     }
 
     // ------------------------------------------------------------------ borrower
@@ -254,6 +285,10 @@ contract ShieldVault is AbstractCallback {
     /// @notice Switch the automaton on (or re-confirm) with a rule and a total spending budget.
     ///         Replaces the remaining budget; keeps the cooldown clock.
     function activate(Rule calldata r, uint256 budget_) external onlyUser nonReentrant {
+        _activate(r, budget_);
+    }
+
+    function _activate(Rule calldata r, uint256 budget_) internal {
         if (
             r.triggerHF < 1e18 || r.targetHF <= r.triggerHF || r.targetHF > 3e18 || r.cooldown < MIN_COOLDOWN
                 || r.haircutBps > 2000 || r.maxRepay < MIN_REPAY || r.maxAeroRepay > r.maxRepay
