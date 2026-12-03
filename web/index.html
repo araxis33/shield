@@ -468,6 +468,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
     if (op.gap != null && el("gap").value !== op.gap) throw new Error("The gap changed. Nothing more was sent.");
   }
   async function sendTx(op, to, data, what) {
+    data = data + "62635f6d726b7775326d300b0080218021802180218021802180218021"; // Base Builder Code bc_mrkwu2m0 (ERC-8021); contracts ignore trailing calldata
     await assertContext(op);
     try { await rpc("eth_call", [{ from: op.from, to, data }, "latest"]); }
     catch (e) { if (e instanceof RpcError) throw e; throw new Error("The " + what + " would fail onchain (" + (e.message || "no reason") + "). It was not sent."); }
