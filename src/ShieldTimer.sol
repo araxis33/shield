@@ -51,6 +51,8 @@ contract ShieldTimer is AbstractReactive {
 
     error NotHub();
     error NotSelf();
+    error NotBorrower();
+    error NotRetired();
     error AlreadyInitialized();
 
     constructor(uint256 originChainId_, uint256 regFee_, uint256 minStart_, IReactiveBridge bridge_) {
@@ -104,6 +106,22 @@ contract ShieldTimer is AbstractReactive {
     function returnFunds() external {
         if (msg.sender != address(this)) revert NotSelf();
         _returnFunds();
+    }
+
+    /// @notice Escape hatch for the borrower (the same address on Reactive): once the vault retired, takes the
+    ///         REACT here straight to `to` on Reactive, after this timer's debt. Works even if an unsubscribe keeps
+    ///         failing or the bridge refuses (paused, below its minimum), so the REACT never waits on either.
+    function borrowerWithdraw(address payable to) external {
+        if (msg.sender != borrower || borrower == address(0)) revert NotBorrower();
+        if (state != 2) revert NotRetired();
+        if (!_settleDebt()) revert NotRetired();
+        if (!feePaid && address(this).balance >= regFee) {
+            feePaid = true;
+            if (regFee != 0) _pay(payable(hub), regFee);
+        }
+        uint256 amount = address(this).balance;
+        if (amount != 0) _pay(to, amount);
+        emit Returned(amount);
     }
 
     function _returnFunds() internal {

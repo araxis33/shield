@@ -293,6 +293,29 @@ contract ShieldTimerTest is Test {
         assertEq(address(timer).balance, 0);
     }
 
+    function test_borrowerWithdrawsOnReactiveWhenUnsubscribeAndBridgeFail() public {
+        ShieldTimer timer = _create(1, MIN_START + FEE);
+        address payable to = payable(makeAddr("borrower on reactive"));
+        vm.prank(borrower);
+        vm.expectRevert(ShieldTimer.NotRetired.selector);
+        timer.borrowerWithdraw(to);
+
+        system.setRefuseUnsubscribe(true);
+        bridge.setRefuse(true);
+        _lifecycle(timer, timer.RETIRED_TOPIC(), 11, 0);
+        assertEq(timer.state(), 2);
+        assertEq(address(timer).balance, MIN_START);
+
+        vm.prank(makeAddr("stranger"));
+        vm.expectRevert(ShieldTimer.NotBorrower.selector);
+        timer.borrowerWithdraw(to);
+
+        vm.prank(borrower);
+        timer.borrowerWithdraw(to);
+        assertEq(to.balance, MIN_START);
+        assertEq(address(timer).balance, 0);
+    }
+
     function test_deferredSweepWaitsForSubscriptionCleanup() public {
         ShieldTimer timer = _create(1, MIN_START + FEE);
         system.setRefuseUnsubscribe(true);
