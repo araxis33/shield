@@ -198,11 +198,11 @@ contract FactoryForkTest is Test {
         (ShieldVault v,) = _create();
         vm.prank(makeAddr("stranger"));
         vm.expectRevert();
-        v.withdrawReserve(1);
+        v.withdrawReserve(1, payable(makeAddr("stranger")));
 
         uint256 before = BORROWER.balance;
         vm.prank(BORROWER);
-        v.withdrawReserve(0.0002 ether);
+        v.withdrawReserve(0.0002 ether, payable(BORROWER));
         assertEq(BORROWER.balance - before, 0.0002 ether);
         assertEq(address(v).balance, 0.0003 ether);
 
@@ -211,7 +211,7 @@ contract FactoryForkTest is Test {
         before = BORROWER.balance;
         uint256 proxyBefore = PROXY.balance;
         vm.prank(BORROWER);
-        v.withdrawReserve(type(uint256).max);
+        v.withdrawReserve(type(uint256).max, payable(BORROWER));
         assertEq(PROXY.balance - proxyBefore, 0.0001 ether, "debt paid to the proxy");
         assertEq(BORROWER.balance - before, 0.0002 ether);
         assertEq(address(v).balance, 0);
@@ -224,8 +224,22 @@ contract FactoryForkTest is Test {
         vm.prank(BORROWER);
         v.stopAndWithdraw();
         assertEq(IERC20(USDC).balanceOf(BORROWER), usdcBefore + 2e6);
-        assertEq(address(v).balance, 0.0005 ether, "ETH waits for withdrawReserve");
+        assertEq(address(v).balance, 0, "ETH went to the proxy against the debt");
         assertTrue(v.retired());
+    }
+
+    function test_exitUSDCSurvivesWalletThatRefusesEth_thenReserveToOtherAddress() public {
+        (ShieldVault v,) = _create();
+        vm.etch(BORROWER, hex"60006000fd"); // a wallet whose receive reverts
+        uint256 usdcBefore = IERC20(USDC).balanceOf(BORROWER);
+        vm.prank(BORROWER);
+        v.stopAndWithdraw();
+        assertEq(IERC20(USDC).balanceOf(BORROWER), usdcBefore + 2e6);
+        assertEq(address(v).balance, 0.0005 ether);
+        address payable other = payable(makeAddr("borrower's other wallet"));
+        vm.prank(BORROWER);
+        v.withdrawReserve(type(uint256).max, other);
+        assertEq(other.balance, 0.0005 ether);
     }
 
     function test_vaultWorksOnLiveData_manualAndOwnTimerViaProxy() public {

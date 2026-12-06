@@ -270,22 +270,38 @@ contract ShieldVault is AbstractCallback {
     /// @notice Anyone may add ETH to this vault's check reserve (pays the Base gas of timer checks).
     ///         It stays on this vault; what the callback proxy is owed is settled from it first.
     function topUpChecks() external payable {
-        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
-        if (debt != 0 && address(this).balance >= debt) _coverDebt();
+        _settle();
     }
 
-    /// @notice The borrower takes ETH of the check reserve back, after what the callback proxy is owed is settled.
-    ///         type(uint256).max takes everything that is free.
-    function withdrawReserve(uint256 amount) external onlyUser nonReentrant {
-        _withdrawReserve(amount);
+    /// @dev Pays what the callback proxy is owed: in full when the balance covers it, otherwise all of the balance
+    ///      through depositTo (the proxy credits it against the debt), so checks resume as soon as possible.
+    function _settle() internal {
+        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
+        if (debt == 0) return;
+        uint256 bal = address(this).balance;
+        if (bal >= debt) _coverDebt();
+        else if (bal != 0) ICallbackProxy(address(_SERVICE_PROVIDER)).depositTo{value: bal}(address(this));
     }
 
-    function _withdrawReserve(uint256 amount) internal {
+    /// @notice The borrower takes ETH of the check reserve back to `to` (any address: a wallet that refuses ETH
+    ///         still gets it out), after what the callback proxy is owed is settled. type(uint256).max = all that is free.
+    function withdrawReserve(uint256 amount, address payable to) external onlyUser nonReentrant {
         uint256 debt = _SERVICE_PROVIDER.debt(address(this));
-        if (debt != 0) _coverDebt();
+        _settle();
         if (amount == type(uint256).max) amount = address(this).balance;
-        _pay(payable(USER), amount);
+        _pay(to, amount);
         emit ReserveWithdrawn(amount, debt);
+    }
+
+    /// @dev Called by the vault on itself from stopAndWithdraw, with capped gas: its failure never undoes the exit.
+    function exitReserve() external {
+        if (msg.sender != address(this)) revert NotUser();
+        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
+        _settle();
+        uint256 eth = address(this).balance;
+        if (eth == 0) return;
+        _pay(payable(USER), eth);
+        emit ReserveWithdrawn(eth, debt);
     }
 
     // ------------------------------------------------------------------ borrower
@@ -330,17 +346,9 @@ contract ShieldVault is AbstractCallback {
     function stopAndWithdraw() external onlyUser nonReentrant {
         _stop();
         _withdraw(reserve);
-        // the ETH reserve comes back too, best effort: a debt above it or a wallet that refuses ETH never blocks
-        // the USDC exit (the rest stays here for withdrawReserve)
-        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
-        if (address(this).balance >= debt) {
-            if (debt != 0) _coverDebt();
-            uint256 eth = address(this).balance;
-            if (eth != 0) {
-                (bool ok,) = payable(USER).call{value: eth}("");
-                if (ok) emit ReserveWithdrawn(eth, debt);
-            }
-        }
+        // the ETH reserve comes back too, best effort with its own gas: a debt, a failing proxy or a wallet that
+        // refuses ETH never undoes the USDC exit (what stays here is taken later with withdrawReserve)
+        try this.exitReserve{gas: 120_000}() {} catch {}
         retired = true;
         emit Retired();
     }
