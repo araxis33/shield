@@ -176,6 +176,7 @@ contract ShieldVault is AbstractCallback {
     event Activated(Rule rule, uint256 budget);
     event Stopped();
     event Retired();
+    event ReserveWithdrawn(uint256 amount, uint256 debtPaid);
     event Protected(address indexed user, uint256 spent, uint256 stressHFBefore, uint256 nativeHFAfter, bool aeroDriven);
     event Skipped(Status status);
 
@@ -246,7 +247,8 @@ contract ShieldVault is AbstractCallback {
             usdc0[p] = u0;
             stockDec[p] = res.decimals;
         }
-        if (msg.value != 0) ICallbackProxy(callbackProxy_).depositTo{value: msg.value}(address(this));
+        // the check reserve stays on this vault's own balance: the callback proxy takes only what checks cost
+        // (pay / debt), and the borrower can take the rest back any time (withdrawReserve, stopAndWithdraw)
     }
 
     // ------------------------------------------------------------------ factory, once
@@ -265,9 +267,25 @@ contract ShieldVault is AbstractCallback {
         if (r.triggerHF != 0) _activate(r, budget_);
     }
 
-    /// @notice Anyone may add ETH to this vault's callback reserve (pays the Base gas of timer checks).
+    /// @notice Anyone may add ETH to this vault's check reserve (pays the Base gas of timer checks).
+    ///         It stays on this vault; what the callback proxy is owed is settled from it first.
     function topUpChecks() external payable {
-        ICallbackProxy(address(_SERVICE_PROVIDER)).depositTo{value: msg.value}(address(this));
+        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
+        if (debt != 0 && address(this).balance >= debt) _coverDebt();
+    }
+
+    /// @notice The borrower takes ETH of the check reserve back, after what the callback proxy is owed is settled.
+    ///         type(uint256).max takes everything that is free.
+    function withdrawReserve(uint256 amount) external onlyUser nonReentrant {
+        _withdrawReserve(amount);
+    }
+
+    function _withdrawReserve(uint256 amount) internal {
+        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
+        if (debt != 0) _coverDebt();
+        if (amount == type(uint256).max) amount = address(this).balance;
+        _pay(payable(USER), amount);
+        emit ReserveWithdrawn(amount, debt);
     }
 
     // ------------------------------------------------------------------ borrower
@@ -308,10 +326,21 @@ contract ShieldVault is AbstractCallback {
         _stop();
     }
 
-    /// @notice Permanently stops the automaton and returns the whole USDC reserve.
+    /// @notice Permanently stops the automaton and returns the whole USDC reserve and the free ETH check reserve.
     function stopAndWithdraw() external onlyUser nonReentrant {
         _stop();
         _withdraw(reserve);
+        // the ETH reserve comes back too, best effort: a debt above it or a wallet that refuses ETH never blocks
+        // the USDC exit (the rest stays here for withdrawReserve)
+        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
+        if (address(this).balance >= debt) {
+            if (debt != 0) _coverDebt();
+            uint256 eth = address(this).balance;
+            if (eth != 0) {
+                (bool ok,) = payable(USER).call{value: eth}("");
+                if (ok) emit ReserveWithdrawn(eth, debt);
+            }
+        }
         retired = true;
         emit Retired();
     }

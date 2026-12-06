@@ -169,7 +169,7 @@ contract FactoryForkTest is Test {
         assertEq(IERC20(USDC).balanceOf(address(v)), 2e6);
         assertTrue(v.active());
         assertEq(v.budget(), 2e6);
-        assertEq(IProxyReserves(PROXY).reserves(address(v)), 0.0005 ether, "callback reserve");
+        assertEq(address(v).balance, 0.0005 ether, "check reserve stays on the vault");
 
         uint256 bridged = _assertCreateLogs(logs, address(v), timer);
         emit log_named_decimal_uint("REACT bridged to timer", bridged, 18);
@@ -192,6 +192,40 @@ contract FactoryForkTest is Test {
         vm.prank(BORROWER);
         vm.expectRevert(ShieldFactory.TooLittleEth.selector);
         f.create{value: 0.0004 ether}(_rule(), 0, 0, 0.0004 ether, 0, "", 0);
+    }
+
+    function test_borrowerTakesCheckReserveBack_debtFirst_strangerCannot() public {
+        (ShieldVault v,) = _create();
+        vm.prank(makeAddr("stranger"));
+        vm.expectRevert();
+        v.withdrawReserve(1);
+
+        uint256 before = BORROWER.balance;
+        vm.prank(BORROWER);
+        v.withdrawReserve(0.0002 ether);
+        assertEq(BORROWER.balance - before, 0.0002 ether);
+        assertEq(address(v).balance, 0.0003 ether);
+
+        // the proxy is owed for a check: settled first, the borrower gets only what is free
+        vm.mockCall(PROXY, abi.encodeWithSignature("debt(address)", address(v)), abi.encode(0.0001 ether));
+        before = BORROWER.balance;
+        uint256 proxyBefore = PROXY.balance;
+        vm.prank(BORROWER);
+        v.withdrawReserve(type(uint256).max);
+        assertEq(PROXY.balance - proxyBefore, 0.0001 ether, "debt paid to the proxy");
+        assertEq(BORROWER.balance - before, 0.0002 ether);
+        assertEq(address(v).balance, 0);
+    }
+
+    function test_exitReturnsUSDCEvenWhenDebtExceedsEthReserve() public {
+        (ShieldVault v,) = _create();
+        vm.mockCall(PROXY, abi.encodeWithSignature("debt(address)", address(v)), abi.encode(1 ether));
+        uint256 usdcBefore = IERC20(USDC).balanceOf(BORROWER);
+        vm.prank(BORROWER);
+        v.stopAndWithdraw();
+        assertEq(IERC20(USDC).balanceOf(BORROWER), usdcBefore + 2e6);
+        assertEq(address(v).balance, 0.0005 ether, "ETH waits for withdrawReserve");
+        assertTrue(v.retired());
     }
 
     function test_vaultWorksOnLiveData_manualAndOwnTimerViaProxy() public {
@@ -230,7 +264,7 @@ contract FactoryForkTest is Test {
         vm.deal(address(7), 1 ether);
         vm.prank(address(7));
         v.topUpChecks{value: 0.001 ether}();
-        assertEq(IProxyReserves(PROXY).reserves(address(v)), 0.0015 ether);
+        assertEq(address(v).balance, 0.0015 ether);
         vm.expectRevert(ShieldFactory.NotVault.selector);
         f.fundChecks{value: 0.0002 ether}(makeAddr("unknown vault"), 0.0001 ether, swapData, minReact);
     }
@@ -238,9 +272,12 @@ contract FactoryForkTest is Test {
     function test_stopAndWithdrawRetiresAndRejectsActivationAndFunding() public {
         (ShieldVault v,) = _create();
         uint256 usdcBefore = IERC20(USDC).balanceOf(BORROWER);
+        uint256 ethBack = BORROWER.balance;
         vm.recordLogs();
         vm.prank(BORROWER);
         v.stopAndWithdraw();
+        assertEq(BORROWER.balance - ethBack, 0.0005 ether, "check reserve ETH comes back on exit");
+        assertEq(address(v).balance, 0);
         Vm.Log[] memory logs = vm.getRecordedLogs();
 
         bool sawStopped;
