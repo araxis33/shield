@@ -169,11 +169,13 @@ contract ShieldVault is AbstractCallback {
     Rule public rule;
     uint256 private locked = 1;
     bool public initialized;
+    bool public retired;
 
     event Deposited(uint256 amount);
     event Withdrawn(uint256 amount);
     event Activated(Rule rule, uint256 budget);
     event Stopped();
+    event Retired();
     event Protected(address indexed user, uint256 spent, uint256 stressHFBefore, uint256 nativeHFAfter, bool aeroDriven);
     event Skipped(Status status);
 
@@ -186,6 +188,7 @@ contract ShieldVault is AbstractCallback {
     error BadPool(uint256 reserveId);
     error Insufficient();
     error NotFactory();
+    error IsRetired();
 
     modifier onlyUser() {
         if (msg.sender != USER) revert NotUser();
@@ -208,13 +211,13 @@ contract ShieldVault is AbstractCallback {
         ISugarHelper sugar_,
         ICLFactory factory_,
         address callbackProxy_,
-        address reactive_,
+        address timer_,
         address user_,
         uint256 feedReserve_,
         uint128 minPoolLiquidity_,
         uint256[] memory reserves_,
         address[] memory pools_
-    ) payable AbstractCallback(IPayable(payable(callbackProxy_)), reactive_) {
+    ) payable AbstractCallback(IPayable(payable(callbackProxy_)), timer_) {
         SPOKE = spoke_;
         ORACLE = IAaveOracle(spoke_.ORACLE());
         GIVER = giver_;
@@ -290,6 +293,7 @@ contract ShieldVault is AbstractCallback {
     }
 
     function _activate(Rule calldata r, uint256 budget_) internal {
+        if (retired) revert IsRetired();
         if (
             r.triggerHF < 1e18 || r.targetHF <= r.triggerHF || r.targetHF > 3e18 || r.cooldown < MIN_COOLDOWN
                 || r.haircutBps > 2000 || r.maxRepay < MIN_REPAY || r.maxAeroRepay > r.maxRepay
@@ -304,10 +308,12 @@ contract ShieldVault is AbstractCallback {
         _stop();
     }
 
-    /// @notice Switch off and take the whole reserve back. A repay already sent to the network may still land first.
+    /// @notice Permanently stops the automaton and returns the whole USDC reserve.
     function stopAndWithdraw() external onlyUser nonReentrant {
         _stop();
         _withdraw(reserve);
+        retired = true;
+        emit Retired();
     }
 
     function _stop() internal {

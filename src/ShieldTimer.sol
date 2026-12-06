@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.29;
+
+import {AbstractReactive} from "@reactive/src/base/AbstractReactive.sol";
+import {AbstractPayer} from "@reactive/src/base/AbstractPayer.sol";
+import {IPayer} from "@reactive/src/interfaces/IPayer.sol";
+import {ISystemContract} from "@reactive/src/interfaces/ISystemContract.sol";
+
+interface IReactiveBridge {
+    function bridge(uint256 uniqueish, address recipient) external payable;
+}
+
+contract ShieldTimer is AbstractReactive {
+    address public constant CRON = 0x0000000000000000000000000000000000fffFfF;
+    uint256 public constant CRON_TOPIC = 0xb49937fb8970e19fd46d48f7e3fb00d659deac0347f79cd7cb542f0fc1503c70;
+    uint256 public constant STOPPED_TOPIC = uint256(keccak256("Stopped()"));
+    uint256 public constant ACTIVATED_TOPIC =
+        uint256(keccak256("Activated((uint64,uint64,uint32,uint16,uint128,uint128),uint256)"));
+    uint256 public constant RETIRED_TOPIC = uint256(keccak256("Retired()"));
+    uint64 public constant CHECK_GAS = 4_000_000;
+    uint256 public constant POKE_GAS = 400_000;
+
+    uint8 private constant STOPPED_SUB = 1;
+    uint8 private constant ACTIVATED_SUB = 2;
+    uint8 private constant RETIRED_SUB = 4;
+    uint8 private constant CRON_SUB = 8;
+    uint8 private constant LIFECYCLE_SUBS = STOPPED_SUB | ACTIVATED_SUB | RETIRED_SUB;
+
+    uint256 public immutable originChainId;
+    address public immutable hub;
+    uint256 public immutable regFee;
+    uint256 public immutable minStart;
+    IReactiveBridge public immutable bridge;
+
+    address public vault;
+    address public borrower;
+    uint8 public state;
+    bool public feePaid;
+    uint8 public subscriptions;
+    uint64 public lastCheck;
+    uint256 public lastBaseBlock;
+    uint256 public lastBaseLogIndex;
+    uint256 public sent;
+
+    event Started();
+    event CheckRequested(uint64 time);
+    event Retired();
+    event Returned(uint256 amount);
+
+    error NotHub();
+    error NotSelf();
+    error AlreadyInitialized();
+
+    constructor(uint256 originChainId_, uint256 regFee_, uint256 minStart_, IReactiveBridge bridge_) {
+        originChainId = originChainId_;
+        hub = msg.sender;
+        regFee = regFee_;
+        minStart = minStart_;
+        bridge = bridge_;
+        // Lock the implementation.
+        vault = address(this);
+        state = 2;
+    }
+
+    function initialize(address vault_, address borrower_, uint8 state_, uint256 baseBlock, uint256 baseLogIndex)
+        external
+    {
+        if (msg.sender != hub) revert NotHub();
+        if (vault != address(0)) revert AlreadyInitialized();
+        vault = vault_;
+        borrower = borrower_;
+        lastBaseBlock = baseBlock;
+        lastBaseLogIndex = baseLogIndex;
+        _setState(state_);
+        _tryMaintain();
+    }
+
+    function reconcile(uint8 state_, uint256 baseBlock, uint256 baseLogIndex) external {
+        if (msg.sender != hub) revert NotHub();
+        _apply(state_, baseBlock, baseLogIndex);
+        _tryMaintain();
+    }
+
+    function running() public view returns (bool) {
+        return state == 1 && (subscriptions & CRON_SUB) != 0;
+    }
+
+    receive() external payable override(AbstractPayer, IPayer) {
+        if (state != 2 && borrower != address(0) && gasleft() > POKE_GAS + 20_000) {
+            _tryMaintain();
+        }
+    }
+
+    /// @notice Settles debt, repairs subscriptions and sweeps retired timers.
+    function poke() external {
+        if (borrower == address(0)) return;
+        _maintain();
+        if (state != 2 || subscriptions != 0 || !_settleDebt()) return;
+
+        uint256 amount = address(this).balance;
+        if (amount == 0) return;
+        uint256 sequence = sent + 1;
+        sent = sequence;
+        try bridge.bridge{value: amount}(uint256(keccak256(abi.encode(address(this), sequence))), borrower) {
+            emit Returned(amount);
+        } catch {
+            sent = sequence - 1;
+        }
+    }
+
+    function maintain() external {
+        if (msg.sender != address(this)) revert NotSelf();
+        _maintain();
+    }
+
+    function _tryMaintain() internal {
+        try this.maintain{gas: POKE_GAS}() {} catch {}
+    }
+
+    function _maintain() internal {
+        if (state != 1) _trySubscription(CRON_SUB, false);
+        if (state == 2) {
+            _trySubscription(STOPPED_SUB, false);
+            _trySubscription(ACTIVATED_SUB, false);
+            _trySubscription(RETIRED_SUB, false);
+            return;
+        }
+
+        _trySubscription(STOPPED_SUB, true);
+        _trySubscription(ACTIVATED_SUB, true);
+        _trySubscription(RETIRED_SUB, true);
+        if (!_settleDebt() || state != 1 || running() || subscriptions != LIFECYCLE_SUBS) return;
+
+        uint256 fee = feePaid ? 0 : regFee;
+        uint256 balance = address(this).balance;
+        if (balance < fee || balance - fee < minStart) return;
+
+        if (fee != 0) _pay(payable(hub), fee);
+        feePaid = true;
+        _setSubscription(CRON_SUB, true);
+        emit Started();
+    }
+
+    function _settleDebt() internal returns (bool) {
+        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
+        if (debt == 0) return true;
+        if (address(this).balance < debt) return false;
+        _pay(payable(address(_SERVICE_PROVIDER)), debt);
+        return _SERVICE_PROVIDER.debt(address(this)) == 0;
+    }
+
+    function _trySubscription(uint8 flag, bool add) internal {
+        if (((subscriptions & flag) != 0) == add) return;
+        try this.setSubscription{gas: 75_000}(flag, add) {} catch {}
+    }
+
+    function setSubscription(uint8 flag, bool add) external {
+        if (msg.sender != address(this)) revert NotSelf();
+        _setSubscription(flag, add);
+    }
+
+    function _setSubscription(uint8 flag, bool add) internal {
+        uint256 chainId = originChainId;
+        address emitter = vault;
+        uint256 topic = STOPPED_TOPIC;
+        if (flag == CRON_SUB) {
+            chainId = block.chainid;
+            emitter = CRON;
+            topic = CRON_TOPIC;
+        } else if (flag == ACTIVATED_SUB) {
+            topic = ACTIVATED_TOPIC;
+        } else if (flag == RETIRED_SUB) {
+            topic = RETIRED_TOPIC;
+        }
+
+        if (add) {
+            SYSTEM.subscribe(chainId, emitter, topic, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+            subscriptions |= flag;
+        } else {
+            SYSTEM.unsubscribe(chainId, emitter, topic, REACTIVE_IGNORE, REACTIVE_IGNORE, REACTIVE_IGNORE);
+            subscriptions &= ~flag;
+        }
+    }
+
+    function react(LogRecord calldata log_) external onlySystem {
+        if (borrower == address(0) || state == 2) return;
+        if (log_.chainId == originChainId && log_.contractAddress == vault) {
+            uint8 nextState;
+            if (log_.topic0 == ACTIVATED_TOPIC) nextState = 1;
+            else if (log_.topic0 == RETIRED_TOPIC) nextState = 2;
+            else if (log_.topic0 != STOPPED_TOPIC) return;
+
+            if (_apply(nextState, log_.blockNumber, log_.logIndex)) _tryMaintain();
+            return;
+        }
+
+        if (
+            !running() || log_.chainId != block.chainid || log_.contractAddress != CRON
+                || log_.topic0 != CRON_TOPIC
+        ) return;
+        _tick();
+    }
+
+    function _apply(uint8 nextState, uint256 baseBlock, uint256 baseLogIndex) internal returns (bool) {
+        if (state == 2) return false;
+        bool newer = baseBlock > lastBaseBlock || (baseBlock == lastBaseBlock && baseLogIndex > lastBaseLogIndex);
+        // A later Stopped can follow Retired on Base. Retirement still wins.
+        if (!newer && nextState != 2) return false;
+        if (newer) {
+            lastBaseBlock = baseBlock;
+            lastBaseLogIndex = baseLogIndex;
+        }
+        _setState(nextState);
+        return true;
+    }
+
+    function _setState(uint8 nextState) internal {
+        state = nextState;
+        if (nextState == 2) emit Retired();
+    }
+
+    function _tick() internal {
+        uint64 now_ = uint64(block.timestamp);
+        uint64 previous = lastCheck;
+        uint256 interval = inWeekendWindow(now_) || inWeekendWindow(previous) ? 15 minutes : 1 hours;
+        if (previous != 0 && uint256(now_) < uint256(previous) + interval) return;
+
+        try SYSTEM.requestCallbackV_1_0(
+            ISystemContract.CallbackConfiguration_V_1_0({
+                chainId: originChainId,
+                recipient: vault,
+                gasLimit: CHECK_GAS,
+                payload: abi.encodeWithSignature("protectByReactive(address)", address(0))
+            })
+        ) {
+            lastCheck = now_;
+            emit CheckRequested(now_);
+        } catch {}
+    }
+
+    function inWeekendWindow(uint256 ts) public pure returns (bool) {
+        uint256 day = (ts / 1 days + 4) % 7;
+        uint256 sec = ts % 1 days;
+        if (day == 6 || day == 0) return true;
+        if (day == 5) return sec >= 20 hours;
+        if (day == 1) return sec < 1 hours + 30 minutes;
+        return false;
+    }
+}
