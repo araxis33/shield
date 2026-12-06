@@ -19,6 +19,7 @@ contract ShieldTimer is AbstractReactive {
     uint256 public constant RETIRED_TOPIC = uint256(keccak256("Retired()"));
     uint64 public constant CHECK_GAS = 4_000_000;
     uint256 public constant POKE_GAS = 400_000;
+    uint256 private constant RETURN_GAS = 200_000;
 
     uint8 private constant STOPPED_SUB = 1;
     uint8 private constant ACTIVATED_SUB = 2;
@@ -41,6 +42,7 @@ contract ShieldTimer is AbstractReactive {
     uint256 public lastBaseBlock;
     uint256 public lastBaseLogIndex;
     uint256 public sent;
+    bool private returningFunds;
 
     event Started();
     event CheckRequested(uint64 time);
@@ -72,13 +74,13 @@ contract ShieldTimer is AbstractReactive {
         lastBaseBlock = baseBlock;
         lastBaseLogIndex = baseLogIndex;
         _setState(state_);
-        _tryMaintain();
+        _tryMaintainAndReturn();
     }
 
     function reconcile(uint8 state_, uint256 baseBlock, uint256 baseLogIndex) external {
         if (msg.sender != hub) revert NotHub();
         _apply(state_, baseBlock, baseLogIndex);
-        _tryMaintain();
+        _tryMaintainAndReturn();
     }
 
     function running() public view returns (bool) {
@@ -86,26 +88,45 @@ contract ShieldTimer is AbstractReactive {
     }
 
     receive() external payable override(AbstractPayer, IPayer) {
-        if (state != 2 && borrower != address(0) && gasleft() > POKE_GAS + 20_000) {
-            _tryMaintain();
-        }
+        if (borrower == address(0) || returningFunds) return;
+        uint256 gasNeeded = POKE_GAS + 20_000;
+        if (state == 2) gasNeeded += RETURN_GAS;
+        if (gasleft() > gasNeeded) _tryMaintainAndReturn();
     }
 
     /// @notice Settles debt, repairs subscriptions and sweeps retired timers.
     function poke() external {
-        if (borrower == address(0)) return;
+        if (borrower == address(0) || returningFunds) return;
         _maintain();
-        if (state != 2 || subscriptions != 0 || !_settleDebt()) return;
+        _returnFunds();
+    }
 
-        uint256 amount = address(this).balance;
-        if (amount == 0) return;
-        uint256 sequence = sent + 1;
-        sent = sequence;
-        try bridge.bridge{value: amount}(uint256(keccak256(abi.encode(address(this), sequence))), borrower) {
-            emit Returned(amount);
-        } catch {
-            sent = sequence - 1;
+    function returnFunds() external {
+        if (msg.sender != address(this)) revert NotSelf();
+        _returnFunds();
+    }
+
+    function _returnFunds() internal {
+        if (state != 2 || subscriptions != 0 || returningFunds) return;
+        returningFunds = true;
+        if (_settleDebt()) {
+            // the hub paid for this clone: it gets its fee back before anything goes home (once, if there is enough)
+            if (!feePaid && address(this).balance >= regFee) {
+                feePaid = true;
+                if (regFee != 0) _pay(payable(hub), regFee);
+            }
+            uint256 amount = address(this).balance;
+            if (amount != 0) {
+                uint256 sequence = sent + 1;
+                try bridge.bridge{value: amount}(
+                    uint256(keccak256(abi.encode(address(this), sequence))), borrower
+                ) {
+                    sent = sequence;
+                    emit Returned(amount);
+                } catch {}
+            }
         }
+        returningFunds = false;
     }
 
     function maintain() external {
@@ -115,6 +136,13 @@ contract ShieldTimer is AbstractReactive {
 
     function _tryMaintain() internal {
         try this.maintain{gas: POKE_GAS}() {} catch {}
+    }
+
+    function _tryMaintainAndReturn() internal {
+        _tryMaintain();
+        if (state == 2 && subscriptions == 0) {
+            try this.returnFunds{gas: RETURN_GAS}() {} catch {}
+        }
     }
 
     function _maintain() internal {
@@ -183,22 +211,26 @@ contract ShieldTimer is AbstractReactive {
     }
 
     function react(LogRecord calldata log_) external onlySystem {
-        if (borrower == address(0) || state == 2) return;
+        if (borrower == address(0)) return;
         if (log_.chainId == originChainId && log_.contractAddress == vault) {
             uint8 nextState;
             if (log_.topic0 == ACTIVATED_TOPIC) nextState = 1;
             else if (log_.topic0 == RETIRED_TOPIC) nextState = 2;
             else if (log_.topic0 != STOPPED_TOPIC) return;
 
-            if (_apply(nextState, log_.blockNumber, log_.logIndex)) _tryMaintain();
+            if (_apply(nextState, log_.blockNumber, log_.logIndex) || (state == 2 && subscriptions != 0)) {
+                // Leave the balance available for the system's charge for this reaction.
+                _tryMaintain();
+            }
             return;
         }
 
-        if (
-            !running() || log_.chainId != block.chainid || log_.contractAddress != CRON
-                || log_.topic0 != CRON_TOPIC
-        ) return;
-        _tick();
+        if (log_.chainId != block.chainid || log_.contractAddress != CRON || log_.topic0 != CRON_TOPIC) return;
+        if (running()) {
+            _tick();
+        } else if ((subscriptions & CRON_SUB) != 0) {
+            _tryMaintain();
+        }
     }
 
     function _apply(uint8 nextState, uint256 baseBlock, uint256 baseLogIndex) internal returns (bool) {
@@ -225,7 +257,7 @@ contract ShieldTimer is AbstractReactive {
         uint256 interval = inWeekendWindow(now_) || inWeekendWindow(previous) ? 15 minutes : 1 hours;
         if (previous != 0 && uint256(now_) < uint256(previous) + interval) return;
 
-        try SYSTEM.requestCallbackV_1_0(
+        try SYSTEM.requestCallbackV_1_0{gas: POKE_GAS}(
             ISystemContract.CallbackConfiguration_V_1_0({
                 chainId: originChainId,
                 recipient: vault,

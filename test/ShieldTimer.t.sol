@@ -261,30 +261,36 @@ contract ShieldTimerTest is Test {
         _tick(timer);
         assertEq(timer.state(), 2);
         assertEq(system.requestCount(), 0);
-        assertEq(bridge.calls(), 0);
+        // the hub's reconcile of a retired timer already sent the REACT home (fee was paid at start)
+        assertEq(bridge.calls(), 1);
+        assertEq(bridge.recipient(), borrower);
+        assertEq(bridge.total(), 2 ether);
+        assertEq(address(timer).balance, 0);
+        uint256 firstId = bridge.lastId();
 
+        // REACT that lands without running receive (e.g. a bridge mint): debt first, refused bridge keeps it
+        vm.deal(address(timer), 2 ether);
         system.setDebt(address(timer), 0.5 ether);
         bridge.setRefuse(true);
         vm.prank(makeAddr("keeper"));
         timer.poke();
         assertEq(system.debt(address(timer)), 0);
         assertEq(address(timer).balance, 1.5 ether);
-        assertEq(timer.sent(), 0);
+        assertEq(bridge.calls(), 1);
 
         bridge.setRefuse(false);
         timer.poke();
-        assertEq(bridge.recipient(), borrower);
-        assertEq(bridge.total(), 1.5 ether);
+        assertEq(bridge.calls(), 2);
+        assertEq(bridge.total(), 3.5 ether);
         assertEq(address(timer).balance, 0);
-        uint256 firstId = bridge.lastId();
+        assertNotEq(bridge.lastId(), firstId);
 
+        // a late delivery with enough gas goes straight home
         (bool ok,) = address(timer).call{value: 0.5 ether}("");
         assertTrue(ok);
-        assertEq(bridge.calls(), 1);
-        timer.poke();
-        assertEq(bridge.calls(), 2);
-        assertEq(bridge.total(), 2 ether);
-        assertNotEq(bridge.lastId(), firstId);
+        assertEq(bridge.calls(), 3);
+        assertEq(bridge.total(), 4 ether);
+        assertEq(address(timer).balance, 0);
     }
 
     function test_deferredSweepWaitsForSubscriptionCleanup() public {
@@ -307,12 +313,15 @@ contract ShieldTimerTest is Test {
         ShieldTimer timer = _create(2, MIN_START);
         assertEq(timer.state(), 2);
         assertEq(timer.subscriptions(), 0);
-        assertFalse(timer.feePaid());
-        assertEq(bridge.calls(), 0);
+        // the hub's fee comes back first, the rest goes home in the same registration
+        assertTrue(timer.feePaid());
+        assertEq(bridge.calls(), 1);
+        assertEq(bridge.recipient(), borrower);
+        assertEq(bridge.total(), MIN_START - FEE);
+        assertEq(address(timer).balance, 0);
 
         timer.poke();
-        assertEq(bridge.recipient(), borrower);
-        assertEq(bridge.total(), MIN_START);
+        assertEq(bridge.calls(), 1);
     }
 
     function test_outOfOrderAndDuplicateLifecycleLogsAndSnapshotsAreIgnored() public {

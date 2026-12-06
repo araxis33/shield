@@ -3,6 +3,8 @@ pragma solidity ^0.8.29;
 
 import {Test, Vm} from "forge-std/Test.sol";
 import {ShieldFactory, IReactBridge} from "../src/ShieldFactory.sol";
+import {ShieldTimerHub} from "../src/ShieldTimerHub.sol";
+import {IReactiveBridge} from "../src/ShieldTimer.sol";
 import {ShieldVault, ISpoke, IGiver, IERC20, ISugarHelper, ICLFactory} from "../src/ShieldVault.sol";
 
 interface IProxyReserves {
@@ -13,9 +15,12 @@ interface ISpokeManager {
     function setUserPositionManager(address positionManager, bool approve) external;
 }
 
-/// A stranger's whole create flow on a Base mainnet fork: live Aave Equities Hub, live KyberSwap route
-/// (calldata built by the page's API call for this factory), live Reactive bridge and callback proxy.
-/// Run: SWAP_DATA=<hex> MIN_REACT=<wei> forge test --match-contract FactoryForkTest (see script/kyber.mjs)
+contract FactoryForkSystem {
+    function subscribe(uint256, address, uint256, uint256, uint256, uint256) external {}
+}
+
+/// The live Base create flow with its Aave spoke, KyberSwap route, Reactive bridge and callback proxy.
+/// Run with SWAP_DATA and MIN_REACT set for the route to AT (see script/kyber.mjs).
 contract FactoryForkTest is Test {
     address constant SPOKE = 0x17905Db0e4A3514467539956c084180616AE7B8D;
     address constant GIVER = 0x9E81c2fDE4E34CAB3AB1667ca3c932dBAED95F08;
@@ -28,10 +33,15 @@ contract FactoryForkTest is Test {
     address constant ROUTER = 0x6131B5fae19EA4f9D964eAc0408E4408b66337b5;
     address constant NVDA_POOL = 0xF668e21993f0ACd7ab00BB1cFbAeD0df28A3C8EC;
     uint256 constant NVDA_RESERVE = 5;
-    address constant AT = 0x5000000000000000000000000000000000000f01; // factory address the swap calldata was built for
-    address constant BORROWER = 0x2ab08a231389fD6c1cb368769aE5Ba3f999209e4; // a real Equities Hub borrower
+    address constant AT = 0x5000000000000000000000000000000000000f01;
+    address constant BORROWER = 0x2ab08a231389fD6c1cb368769aE5Ba3f999209e4;
+    address constant SYSTEM = 0x8888888888888888888888888888888888888888;
 
-    address hub = makeAddr("hub");
+    bytes32 constant VAULT_CREATED = keccak256("VaultCreated(address,address,address,uint8)");
+    bytes32 constant CHECKS_FUNDED = keccak256("ChecksFunded(address,address,uint256)");
+    bytes32 constant INITIAL_MESSAGE = keccak256("InitialMessage(uint256,uint256,uint256,address,address)");
+
+    ShieldTimerHub hub;
     ShieldFactory f;
     bytes swapData;
     uint256 minReact;
@@ -40,6 +50,11 @@ contract FactoryForkTest is Test {
         vm.createSelectFork(vm.envOr("BASE_RPC", string("https://mainnet.base.org")));
         swapData = vm.envBytes("SWAP_DATA");
         minReact = vm.envUint("MIN_REACT");
+
+        // The hub's constructor only needs the system subscription call to compute the real clone hash.
+        vm.etch(SYSTEM, address(new FactoryForkSystem()).code);
+        hub = new ShieldTimerHub(8453, AT, 0.1 ether, 2 ether, IReactiveBridge(makeAddr("reactive bridge")));
+
         uint256[] memory ids = new uint256[](1);
         address[] memory pools = new address[](1);
         ids[0] = NVDA_RESERVE;
@@ -51,7 +66,8 @@ contract FactoryForkTest is Test {
             sugar: ISugarHelper(SUGAR),
             clFactory: ICLFactory(CL_FACTORY),
             callbackProxy: PROXY,
-            hub: hub,
+            hub: address(hub),
+            timerCodeHash: hub.timerCodeHash(),
             feedReserve: NVDA_RESERVE,
             minPoolLiquidity: 1e12,
             react: IERC20(REACT),
@@ -60,6 +76,8 @@ contract FactoryForkTest is Test {
             minCheckReserve: 0.0005 ether
         });
         deployCodeTo("ShieldFactory.sol:ShieldFactory", abi.encode(c, ids, pools), AT);
+        // a contract deployed on Base starts at nonce 1 (EIP-161); deployCodeTo leaves 0
+        vm.setNonce(AT, 1);
         f = ShieldFactory(payable(AT));
         deal(USDC, BORROWER, 5e6);
         vm.deal(BORROWER, 1 ether);
@@ -77,15 +95,63 @@ contract FactoryForkTest is Test {
     }
 
     function _create() internal returns (ShieldVault v, uint256 ethBefore) {
+        address predicted = f.nextVault();
         ethBefore = BORROWER.balance;
         vm.startPrank(BORROWER);
         ISpokeManager(SPOKE).setUserPositionManager(GIVER, true);
         IERC20(USDC).approve(AT, 2e6);
-        address a = f.create{value: 0.0005 ether + 0.0001 ether + 0.0001 ether}(
+        address created = f.create{value: 0.0007 ether}(
             _rule(), 2e6, 2e6, 0.0005 ether, 0.0001 ether, swapData, minReact
         );
         vm.stopPrank();
-        v = ShieldVault(payable(a));
+        assertEq(created, predicted, "factory CREATE prediction");
+        v = ShieldVault(payable(created));
+    }
+
+    function _assertCreateLogs(Vm.Log[] memory logs, address vault, address timer)
+        internal
+        returns (uint256 bridged)
+    {
+        bool sawCreated;
+        bool sawBridge;
+        bool sawFunded;
+        uint256 reported;
+        for (uint256 i; i < logs.length; ++i) {
+            Vm.Log memory entry = logs[i];
+            if (entry.topics.length == 0) continue;
+
+            bytes32 topic = entry.topics[0];
+            if (entry.emitter == AT && topic == VAULT_CREATED) {
+                assertFalse(sawCreated);
+                assertEq(entry.topics.length, 4);
+                assertEq(entry.topics[1], bytes32(uint256(uint160(BORROWER))));
+                assertEq(entry.topics[2], bytes32(uint256(uint160(vault))));
+                assertEq(entry.topics[3], bytes32(uint256(uint160(timer))));
+                assertEq(uint256(abi.decode(entry.data, (uint8))), 1, "vault starts active");
+                sawCreated = true;
+            } else if (entry.emitter == BRIDGE && topic == INITIAL_MESSAGE) {
+                assertFalse(sawBridge);
+                assertEq(entry.topics.length, 4);
+                (address sender, address recipient) = abi.decode(entry.data, (address, address));
+                assertEq(sender, AT);
+                assertEq(recipient, timer, "bridge recipient is the personal timer");
+                bridged = uint256(entry.topics[3]);
+                sawBridge = true;
+            } else if (entry.emitter == AT && topic == CHECKS_FUNDED) {
+                assertFalse(sawFunded);
+                assertEq(entry.topics.length, 3);
+                assertEq(entry.topics[1], bytes32(uint256(uint160(vault))));
+                assertEq(entry.topics[2], bytes32(uint256(uint160(BORROWER))));
+                reported = abi.decode(entry.data, (uint256));
+                sawFunded = true;
+            }
+        }
+        assertTrue(sawCreated, "missing VaultCreated");
+        assertTrue(sawBridge, "missing bridge submission in create");
+        assertTrue(sawFunded, "missing ChecksFunded");
+        assertGt(bridged, 0);
+        assertGe(bridged, minReact);
+        assertEq(reported, bridged, "factory and bridge amounts agree");
     }
 
     function test_strangerCreatesProtectedVaultInOneCall() public {
@@ -93,40 +159,23 @@ contract FactoryForkTest is Test {
         (ShieldVault v, uint256 ethBefore) = _create();
         Vm.Log[] memory logs = vm.getRecordedLogs();
 
+        address timer = hub.timerAddress(address(v));
+        assertEq(f.timerAddress(address(v)), timer);
         assertEq(f.vaultOf(BORROWER), address(v));
         assertTrue(f.isVault(address(v)));
         assertEq(v.USER(), BORROWER);
-        assertEq(v._CALLBACK_SENDER(), hub, "vault takes callbacks only from the hub");
+        assertEq(v._CALLBACK_SENDER(), timer);
         assertEq(v.reserve(), 2e6);
         assertEq(IERC20(USDC).balanceOf(address(v)), 2e6);
         assertTrue(v.active());
         assertEq(v.budget(), 2e6);
         assertEq(IProxyReserves(PROXY).reserves(address(v)), 0.0005 ether, "callback reserve");
 
-        // REACT went to the bridge for the hub; factory keeps nothing
-        uint256 bridged;
-        bool sawBridge;
-        for (uint256 i; i < logs.length; ++i) {
-            if (logs[i].emitter == AT && logs[i].topics[0] == keccak256("VaultCreated(address,address,uint256,bool)")) {
-                bool act;
-                (bridged, act) = abi.decode(logs[i].data, (uint256, bool));
-                assertTrue(act, "event says the vault is on");
-                assertEq(address(uint160(uint256(logs[i].topics[1]))), BORROWER);
-                assertEq(address(uint160(uint256(logs[i].topics[2]))), address(v));
-            }
-            if (logs[i].emitter == BRIDGE && logs[i].topics[0] == keccak256("InitialMessage(uint256,uint256,uint256,address,address)")) {
-                (address sender, address recipient) = abi.decode(logs[i].data, (address, address));
-                assertEq(sender, AT);
-                assertEq(recipient, hub, "bridged to the hub");
-                sawBridge = true;
-            }
-        }
-        assertTrue(sawBridge);
-        assertGe(bridged, minReact);
-        emit log_named_decimal_uint("REACT bridged to hub", bridged, 18);
+        uint256 bridged = _assertCreateLogs(logs, address(v), timer);
+        emit log_named_decimal_uint("REACT bridged to timer", bridged, 18);
         assertEq(IERC20(REACT).balanceOf(AT), 0);
         assertEq(IERC20(REACT).allowance(AT, BRIDGE), 0);
-        assertEq(AT.balance, 0, "no ETH left in the factory");
+        assertEq(AT.balance, 0, "factory ETH balance");
         uint256 spent = ethBefore - BORROWER.balance;
         emit log_named_decimal_uint("ETH spent (reserve + swap + bridge fee)", spent, 18);
         assertLt(spent, 0.0007 ether, "unused bridge fee came back");
@@ -145,19 +194,25 @@ contract FactoryForkTest is Test {
         f.create{value: 0.0004 ether}(_rule(), 0, 0, 0.0004 ether, 0, "", 0);
     }
 
-    function test_vaultWorksOnLiveData_manualAndHubOnly() public {
+    function test_vaultWorksOnLiveData_manualAndOwnTimerViaProxy() public {
         (ShieldVault v,) = _create();
-        // anyone can run a check; on a healthy loan it says why it did nothing
-        vm.prank(makeAddr("anyone"));
+        address anyone = makeAddr("anyone");
+        address timer = hub.timerAddress(address(v));
+        vm.prank(anyone);
         try v.protect() {} catch (bytes memory err) {
             assertEq(bytes4(err), ShieldVault.NotProtected.selector);
         }
-        // the timer path accepts only the hub as callback sender
+
+        vm.prank(anyone);
+        vm.expectRevert();
+        v.protectByReactive(timer);
+
         vm.prank(PROXY);
         vm.expectRevert();
-        v.protectByReactive(makeAddr("other hub"));
+        v.protectByReactive(address(hub));
+
         vm.prank(PROXY);
-        v.protectByReactive(hub);
+        v.protectByReactive(timer);
     }
 
     function test_initOnlyOnceOnlyFactory() public {
@@ -177,24 +232,69 @@ contract FactoryForkTest is Test {
         v.topUpChecks{value: 0.001 ether}();
         assertEq(IProxyReserves(PROXY).reserves(address(v)), 0.0015 ether);
         vm.expectRevert(ShieldFactory.NotVault.selector);
-        f.fundChecks{value: 0.0002 ether}(makeAddr("not a vault"), 0.0001 ether, swapData, minReact);
+        f.fundChecks{value: 0.0002 ether}(makeAddr("unknown vault"), 0.0001 ether, swapData, minReact);
+    }
+
+    function test_stopAndWithdrawRetiresAndRejectsActivationAndFunding() public {
+        (ShieldVault v,) = _create();
+        uint256 usdcBefore = IERC20(USDC).balanceOf(BORROWER);
+        vm.recordLogs();
+        vm.prank(BORROWER);
+        v.stopAndWithdraw();
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+
+        bool sawStopped;
+        bool sawRetired;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter != address(v) || logs[i].topics.length == 0) continue;
+            if (logs[i].topics[0] == keccak256("Stopped()")) {
+                assertFalse(sawStopped);
+                assertFalse(sawRetired);
+                sawStopped = true;
+            } else if (logs[i].topics[0] == keccak256("Retired()")) {
+                assertTrue(sawStopped, "Stopped precedes Retired");
+                assertFalse(sawRetired);
+                sawRetired = true;
+            }
+        }
+        assertTrue(sawRetired, "missing Retired");
+        assertTrue(v.retired());
+        assertFalse(v.active());
+        assertEq(v.reserve(), 0);
+        assertEq(IERC20(USDC).balanceOf(BORROWER), usdcBefore + 2e6);
+
+        vm.prank(BORROWER);
+        vm.expectRevert(ShieldVault.IsRetired.selector);
+        v.activate(_rule(), 2e6);
+
+        address payer = makeAddr("third-party payer");
+        vm.deal(payer, 1 ether);
+        vm.prank(payer);
+        vm.expectRevert(ShieldFactory.IsRetired.selector);
+        f.fundChecks{value: 0.0002 ether}(address(v), 0.0001 ether, swapData, minReact);
     }
 
     function test_refundsOnlyTheCallersSurplus_notETHAlreadyThere() public {
-        vm.deal(AT, 0.01 ether); // someone's ETH sitting in the factory
+        vm.deal(AT, 0.01 ether);
         (, uint256 ethBefore) = _create();
-        assertEq(AT.balance, 0.01 ether, "not swept by the next caller");
+        assertEq(AT.balance, 0.01 ether, "factory retains its starting ETH");
         assertLt(ethBefore - BORROWER.balance, 0.0007 ether);
-        assertGt(ethBefore - BORROWER.balance, 0.0006 ether - 1, "caller paid reserve + swap at least");
+        assertGt(ethBefore - BORROWER.balance, 0.0006 ether - 1, "caller paid reserve and swap");
     }
 
     function test_badSwapRejectedWholeCreateReverts() public {
+        address predicted = f.nextVault();
         vm.startPrank(BORROWER);
+        ISpokeManager(SPOKE).setUserPositionManager(GIVER, true);
         IERC20(USDC).approve(AT, 2e6);
-        vm.expectRevert();
-        f.create{value: 0.0007 ether}(_rule(), 2e6, 2e6, 0.0005 ether, 0.0001 ether, swapData, minReact * 2);
+        vm.expectPartialRevert(ShieldFactory.TooLittleReact.selector);
+        f.create{value: 0.0007 ether}(
+            _rule(), 2e6, 2e6, 0.0005 ether, 0.0001 ether, swapData, type(uint256).max
+        );
         vm.stopPrank();
         assertEq(f.vaultOf(BORROWER), address(0));
         assertEq(IERC20(USDC).balanceOf(BORROWER), 5e6);
+        assertEq(f.nextVault(), predicted);
+        assertEq(predicted.code.length, 0);
     }
 }
