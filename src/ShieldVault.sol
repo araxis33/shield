@@ -10,6 +10,18 @@ interface ICallbackProxy {
     function depositTo(address callbackContract) external payable;
 }
 
+/// @dev Base wrapped REACT to native REACT.
+interface IReactBridge {
+    function bridge(uint256 uniqueish, address recipient, uint256 amount) external payable;
+    function gas_fee() external view returns (uint256);
+}
+
+/// @dev What the vault reads from the factory that deployed it.
+interface IShieldFactory {
+    function REACT() external view returns (IERC20);
+    function BRIDGE() external view returns (IReactBridge);
+}
+
 interface ISpoke {
     struct Reserve {
         address underlying;
@@ -170,6 +182,7 @@ contract ShieldVault is AbstractCallback {
     uint256 private locked = 1;
     bool public initialized;
     bool public retired;
+    uint256 private bridgeNonce;
 
     event Deposited(uint256 amount);
     event Withdrawn(uint256 amount);
@@ -177,6 +190,8 @@ contract ShieldVault is AbstractCallback {
     event Stopped();
     event Retired();
     event ReserveWithdrawn(uint256 amount, uint256 debtPaid);
+    event FeeKept(uint256 amount);
+    event ReactTaken(uint256 amount);
     event Protected(address indexed user, uint256 spent, uint256 stressHFBefore, uint256 nativeHFAfter, bool aeroDriven);
     event Skipped(Status status);
 
@@ -304,6 +319,42 @@ contract ShieldVault is AbstractCallback {
         emit ReserveWithdrawn(eth, debt);
     }
 
+    /// @notice Bridges `amount` of REACT held by this vault to its personal timer on Reactive Network, with msg.value
+    ///         as the bridge fee (the bridge returns any excess to its payer, or to this reserve if the payer
+    ///         refuses ETH). A failed Reactive delivery returns REACT to this vault, where `takeReact` recovers it.
+    function sendToClock(uint256 amount) external payable nonReentrant {
+        if (msg.sender != FACTORY && msg.sender != USER) revert NotUser();
+        if (retired) revert IsRetired();
+        IERC20 react = IShieldFactory(FACTORY).REACT();
+        IReactBridge bridge = IShieldFactory(FACTORY).BRIDGE();
+        if (address(react) == address(USDC)) revert BadPool(USDC_RESERVE);
+        if (amount == 0 || _CALLBACK_SENDER == address(0) || react.balanceOf(address(this)) < amount) {
+            revert Insufficient();
+        }
+        uint256 ethBefore = address(this).balance - msg.value;
+        if (!react.approve(address(bridge), amount)) revert TransferFailed();
+        bridge.bridge{value: msg.value}(
+            uint256(keccak256(abi.encode(address(this), ++bridgeNonce))), _CALLBACK_SENDER, amount
+        );
+        if (react.allowance(address(this), address(bridge)) != 0) revert TransferFailed();
+        uint256 extra = address(this).balance - ethBefore;
+        if (extra != 0) {
+            (bool ok,) = payable(msg.sender).call{value: extra, gas: 50_000}("");
+            if (!ok) emit FeeKept(extra);
+        }
+    }
+
+    /// @notice Returns any REACT held by this vault (e.g. after a failed bridge delivery) to the borrower.
+    function takeReact() external onlyUser nonReentrant returns (uint256 amount) {
+        IERC20 react = IShieldFactory(FACTORY).REACT();
+        if (address(react) == address(USDC)) revert BadPool(USDC_RESERVE);
+        amount = react.balanceOf(address(this));
+        if (amount != 0) {
+            if (!react.transfer(USER, amount)) revert TransferFailed();
+            emit ReactTaken(amount);
+        }
+    }
+
     // ------------------------------------------------------------------ borrower
 
     /// @notice Add USDC to the reserve. Credits what actually arrived. Does not switch the automaton on.
@@ -378,6 +429,10 @@ contract ShieldVault is AbstractCallback {
 
     /// @notice Reactive Network timer. A quiet tick logs why it did nothing instead of reverting.
     function protectByReactive(address rvm) external onlyServiceProvider onlyCallbackSender(rvm) nonReentrant {
+        if (retired) {
+            emit Retired();
+            return;
+        }
         (Status st,) = _run();
         if (st != Status.Repaid) emit Skipped(st);
     }

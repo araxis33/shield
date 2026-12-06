@@ -2,7 +2,96 @@
 pragma solidity ^0.8.29;
 
 import {Test, console2} from "forge-std/Test.sol";
-import {ShieldVault, ISpoke, IGiver, IERC20, ISugarHelper, IAaveOracle, ICLFactory} from "../src/ShieldVault.sol";
+import {ShieldVault, IReactBridge, IShieldFactory, ISpoke, IGiver, IERC20, ISugarHelper, IAaveOracle, ICLFactory} from "../src/ShieldVault.sol";
+
+contract MockVaultReact is IERC20 {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+
+    function approve(address spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        return true;
+    }
+}
+
+contract MockVaultBridge is IReactBridge {
+    IERC20 public immutable token;
+    address public lastSender;
+    address public lastRecipient;
+    uint256 public lastAmount;
+    uint256 public fee = 0.00001 ether;
+
+    constructor(IERC20 token_) {
+        token = token_;
+    }
+
+    function gas_fee() external pure returns (uint256) {
+        return 2_000_000;
+    }
+
+    function bridge(uint256, address recipient, uint256 amount) external payable {
+        require(msg.value >= fee, "fee");
+        token.transferFrom(msg.sender, address(this), amount);
+        lastSender = msg.sender;
+        lastRecipient = recipient;
+        lastAmount = amount;
+        uint256 extra = msg.value - fee;
+        if (extra != 0) {
+            (bool ok,) = payable(msg.sender).call{value: extra}("");
+            require(ok, "refund");
+        }
+    }
+}
+
+contract MockVaultFactory is IShieldFactory {
+    IERC20 public immutable REACT;
+    IReactBridge public immutable BRIDGE;
+
+    constructor(IERC20 react_, IReactBridge bridge_) {
+        REACT = react_;
+        BRIDGE = bridge_;
+    }
+
+    function deployVault(
+        ISpoke spoke_,
+        IGiver giver_,
+        IERC20 usdc_,
+        ISugarHelper sugar_,
+        ICLFactory factory_,
+        address proxy_,
+        address timer_,
+        address user_,
+        uint256 feed_,
+        uint128 minLiq_,
+        uint256[] memory reserves_,
+        address[] memory pools_
+    ) external returns (ShieldVault) {
+        return new ShieldVault(spoke_, giver_, usdc_, sugar_, factory_, proxy_, timer_, user_, feed_, minLiq_, reserves_, pools_);
+    }
+
+    function forwardSendToClock(ShieldVault v, uint256 amount, uint256 ethValue) external {
+        v.sendToClock{value: ethValue}(amount);
+    }
+
+    receive() external payable {}
+}
 
 interface ISpokeW {
     function setUserPositionManager(address positionManager, bool approve) external;
@@ -554,5 +643,94 @@ contract ShieldVaultTest is Test {
         vm.prank(PROXY);
         vault.protectByReactive(rvm);
         assertEq(vault.reserve(), 1_500e6);
+    }
+
+    function test_callbackAfterStopAndWithdrawEmitsRetired() public {
+        fund(100e6, true);
+        activate(1.5e18, 2e18, 100e6, 0, 100e6);
+        vm.prank(user);
+        vault.stopAndWithdraw();
+        assertTrue(vault.retired());
+
+        vm.expectEmit(address(vault));
+        emit ShieldVault.Retired();
+        vm.prank(PROXY);
+        vault.protectByReactive(rvm);
+    }
+
+    function test_cooldown15MinutesEnforcedWith10MinuteCallbacks() public {
+        uint256 h = hf();
+        fund(1_000e6, true);
+        activate(h + 0.3e18, h + 0.5e18, 100e6, 0, 300e6);
+        goWeekend();
+        uint256 t = vm.getBlockTimestamp();
+
+        uint256 d0 = debt();
+        vm.prank(PROXY);
+        vault.protectByReactive(rvm);
+        assertApproxEqAbs(d0 - debt(), 100e6, 2, "first weekend callback repays");
+
+        vm.warp(t + 10 minutes);
+        vm.expectEmit(address(vault));
+        emit ShieldVault.Skipped(ShieldVault.Status.Cooldown);
+        vm.prank(PROXY);
+        vault.protectByReactive(rvm);
+        assertEq(vault.budget(), 200e6, "10-minute callback does not bypass 15-min vault cooldown");
+
+        vm.warp(t + 15 minutes);
+        vm.prank(PROXY);
+        vault.protectByReactive(rvm);
+        assertEq(vault.budget(), 100e6, "repays again after 15 minutes");
+    }
+
+    function test_sendToClockAndTakeReact() public {
+        MockVaultReact react = new MockVaultReact();
+        MockVaultBridge br = new MockVaultBridge(react);
+        MockVaultFactory mf = new MockVaultFactory(react, br);
+        ShieldVault v = mf.deployVault(SPOKE, GIVER, USDC, SUGAR, FACTORY, PROXY, rvm, user, coll, 1e12, reserves, pools);
+
+        react.mint(address(v), 10 ether);
+        vm.deal(address(mf), 1 ether);
+        uint256 mfBefore = address(mf).balance;
+        mf.forwardSendToClock(v, 6 ether, 0.001 ether);
+        assertEq(br.lastSender(), address(v), "bridge sender is the vault");
+        assertEq(br.lastRecipient(), rvm, "bridge recipient is the personal timer");
+        assertEq(br.lastAmount(), 6 ether);
+        assertEq(react.balanceOf(address(v)), 4 ether);
+        assertEq(react.allowance(address(v), address(br)), 0);
+        assertEq(mfBefore - address(mf).balance, br.fee(), "only actual bridge fee spent");
+        assertEq(address(v).balance, 0, "refund did not stay in vault ETH reserve");
+
+        // stranger cannot take REACT or send to clock
+        address stranger = makeAddr("stranger");
+        vm.deal(stranger, 1 ether);
+        vm.startPrank(stranger);
+        vm.expectRevert(ShieldVault.NotUser.selector);
+        v.takeReact();
+        vm.expectRevert(ShieldVault.NotUser.selector);
+        v.sendToClock{value: 0.001 ether}(1 ether);
+        vm.stopPrank();
+
+        // user can resend REACT to clock while active
+        vm.deal(user, 1 ether);
+        uint256 fee = br.fee();
+        uint256 userBefore = user.balance;
+        vm.prank(user);
+        v.sendToClock{value: fee}(2 ether);
+        assertEq(userBefore - user.balance, fee);
+        assertEq(react.balanceOf(address(v)), 2 ether);
+
+        // after retirement, sendToClock reverts IsRetired, while takeReact recovers stuck REACT (e.g. DeliveryRejection)
+        vm.prank(user);
+        v.stopAndWithdraw();
+        vm.prank(user);
+        vm.expectRevert(ShieldVault.IsRetired.selector);
+        v.sendToClock{value: 0.001 ether}(1 ether);
+
+        vm.prank(user);
+        uint256 taken = v.takeReact();
+        assertEq(taken, 2 ether);
+        assertEq(react.balanceOf(user), 2 ether);
+        assertEq(react.balanceOf(address(v)), 0);
     }
 }

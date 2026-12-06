@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.29;
 
-import {ShieldVault, ISpoke, IGiver, IERC20, ISugarHelper, ICLFactory} from "./ShieldVault.sol";
-
-/// @dev Base wrapped REACT to native REACT.
-interface IReactBridge {
-    function bridge(uint256 uniqueish, address recipient, uint256 amount) external payable;
-    function gas_fee() external view returns (uint256);
-}
+import {ShieldVault, IReactBridge, ISpoke, IGiver, IERC20, ISugarHelper, ICLFactory} from "./ShieldVault.sol";
 
 contract ShieldFactory {
     ISpoke public immutable SPOKE;
@@ -24,6 +18,7 @@ contract ShieldFactory {
     IReactBridge public immutable BRIDGE;
     address public immutable ROUTER;
     uint256 public immutable MIN_CHECK_RESERVE;
+    uint256 public immutable MIN_REACT;
     uint256 public constant ANNOUNCE_GAP = 1 hours;
 
     uint256[] internal reserveIds;
@@ -32,7 +27,6 @@ contract ShieldFactory {
     mapping(address user => address vault) public vaultOf;
     mapping(address vault => bool) public isVault;
     mapping(address vault => uint256 time) public announcedAt;
-    uint256 private bridgeNonce;
     uint256 private vaultNonce = 1;
     uint256 private locked = 1;
     uint256 private held;
@@ -84,12 +78,14 @@ contract ShieldFactory {
         IReactBridge bridge;
         address router;
         uint256 minCheckReserve;
+        uint256 minReact;
     }
 
     constructor(Config memory c, uint256[] memory reserveIds_, address[] memory pools_) {
         if (
             reserveIds_.length != pools_.length || c.hub == address(0) || c.timerCodeHash == bytes32(0)
-                || c.router == address(0)
+                || c.router == address(0) || address(c.react) == address(0) || address(c.bridge) == address(0)
+                || address(c.react) == address(c.usdc) || c.minReact == 0
         ) revert BadConfig();
         SPOKE = c.spoke;
         GIVER = c.giver;
@@ -105,6 +101,7 @@ contract ShieldFactory {
         BRIDGE = c.bridge;
         ROUTER = c.router;
         MIN_CHECK_RESERVE = c.minCheckReserve;
+        MIN_REACT = c.minReact;
         reserveIds = reserveIds_;
         pools = pools_;
     }
@@ -152,6 +149,7 @@ contract ShieldFactory {
         address current = vaultOf[msg.sender];
         if (current != address(0) && !ShieldVault(payable(current)).retired()) revert HasVault();
         if (checkEth < MIN_CHECK_RESERVE || msg.value < checkEth + swapEth) revert TooLittleEth();
+        if (rule.triggerHF != 0 && swapEth == 0) revert TooLittleEth();
 
         vault = _createVault(checkEth);
         uint256 credited;
@@ -165,7 +163,7 @@ contract ShieldFactory {
         position.initByFactory(rule, budget, credited);
         address timer = timerAddress(vault);
         emit VaultCreated(msg.sender, vault, timer, _state(position));
-        uint256 bridged = _buyAndBridge(timer, swapEth, msg.value - checkEth - swapEth, swapData, minReact);
+        uint256 bridged = _buyAndBridge(vault, swapEth, msg.value - checkEth - swapEth, swapData, minReact);
         if (bridged != 0) emit ChecksFunded(vault, msg.sender, bridged);
     }
 
@@ -205,7 +203,7 @@ contract ShieldFactory {
         if (!isVault[vault]) revert NotVault();
         if (ShieldVault(payable(vault)).retired()) revert IsRetired();
         if (swapEth == 0 || msg.value < swapEth) revert TooLittleEth();
-        uint256 bridged = _buyAndBridge(timerAddress(vault), swapEth, msg.value - swapEth, swapData, minReact);
+        uint256 bridged = _buyAndBridge(vault, swapEth, msg.value - swapEth, swapData, minReact);
         emit ChecksFunded(vault, msg.sender, bridged);
     }
 
@@ -223,7 +221,7 @@ contract ShieldFactory {
         return vault.active() ? 1 : 0;
     }
 
-    function _buyAndBridge(address timer, uint256 swapEth, uint256 feeEth, bytes calldata swapData, uint256 minReact)
+    function _buyAndBridge(address vault, uint256 swapEth, uint256 feeEth, bytes calldata swapData, uint256 minReact)
         internal
         returns (uint256 got)
     {
@@ -232,10 +230,9 @@ contract ShieldFactory {
         (bool ok,) = ROUTER.call{value: swapEth}(swapData);
         if (!ok) revert SwapFailed();
         got = REACT.balanceOf(address(this)) - before;
-        if (got < minReact || got == 0) revert TooLittleReact(got);
-        if (!REACT.approve(address(BRIDGE), got)) revert TransferFailed();
-        BRIDGE.bridge{value: feeEth}(uint256(keccak256(abi.encode(msg.sender, block.number, ++bridgeNonce))), timer, got);
-        if (REACT.allowance(address(this), address(BRIDGE)) != 0) revert TransferFailed();
+        if (got < MIN_REACT || got < minReact) revert TooLittleReact(got);
+        if (!REACT.transfer(vault, got)) revert TransferFailed();
+        ShieldVault(payable(vault)).sendToClock{value: feeEth}(got);
     }
 
     receive() external payable {}

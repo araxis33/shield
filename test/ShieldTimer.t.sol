@@ -75,7 +75,7 @@ contract ShieldTimerTest is Test {
     address private constant SYSTEM = 0x8888888888888888888888888888888888888888;
     address private constant CRON = 0x0000000000000000000000000000000000fffFfF;
     uint256 private constant BASE = 8453;
-    uint256 private constant CRON_TOPIC = 0xb49937fb8970e19fd46d48f7e3fb00d659deac0347f79cd7cb542f0fc1503c70;
+    uint256 private constant CRON_TOPIC = 0xe20b31294d84c3661ddc8f423abb9c70310d0cf172aa2714ead78029b325e3f4;
     uint256 private constant FEE = 0.25 ether;
     uint256 private constant MIN_START = 2 ether;
     uint256 private constant FRIDAY = 1795132800;
@@ -121,6 +121,7 @@ contract ShieldTimerTest is Test {
         assertEq(bytes32(timer.STOPPED_TOPIC()), ShieldVault.Stopped.selector);
         assertEq(bytes32(timer.ACTIVATED_TOPIC()), ShieldVault.Activated.selector);
         assertEq(bytes32(timer.RETIRED_TOPIC()), ShieldVault.Retired.selector);
+        assertEq(timer.CRON_TOPIC(), CRON_TOPIC);
     }
 
     function test_mismatchRefusedForNewAndExistingTimer() public {
@@ -181,23 +182,33 @@ contract ShieldTimerTest is Test {
         _tick(timer);
         assertEq(system.requestCount(), 4);
 
+        vm.warp(FRIDAY + 20 hours + 10 minutes - 1);
+        _tick(timer);
+        assertEq(system.requestCount(), 4);
+        vm.warp(FRIDAY + 20 hours + 10 minutes);
+        _tick(timer);
+        assertEq(system.requestCount(), 5);
+        vm.warp(FRIDAY + 20 hours + 23 minutes);
+        _tick(timer);
+        assertEq(system.requestCount(), 6);
+
         vm.warp(MONDAY_OPEN - 5 minutes);
         _tick(timer);
-        assertEq(system.requestCount(), 5);
-        vm.warp(MONDAY_OPEN + 10 minutes - 1);
-        _tick(timer);
-        assertEq(system.requestCount(), 5);
-        vm.warp(MONDAY_OPEN + 10 minutes);
-        _tick(timer);
-        assertEq(system.requestCount(), 6);
-        vm.warp(MONDAY_OPEN + 25 minutes);
-        _tick(timer);
-        assertEq(system.requestCount(), 6);
-        vm.warp(MONDAY_OPEN + 70 minutes);
+        assertEq(system.requestCount(), 7);
+        vm.warp(MONDAY_OPEN + 5 minutes - 1);
         _tick(timer);
         assertEq(system.requestCount(), 7);
+        vm.warp(MONDAY_OPEN + 5 minutes);
+        _tick(timer);
+        assertEq(system.requestCount(), 8);
+        vm.warp(MONDAY_OPEN + 20 minutes);
+        _tick(timer);
+        assertEq(system.requestCount(), 8);
+        vm.warp(MONDAY_OPEN + 65 minutes);
+        _tick(timer);
+        assertEq(system.requestCount(), 9);
 
-        ISystemContract.CallbackConfiguration_V_1_0 memory cfg = system.request(6);
+        ISystemContract.CallbackConfiguration_V_1_0 memory cfg = system.request(8);
         assertEq(system.requester(), address(timer));
         assertEq(cfg.chainId, BASE);
         assertEq(cfg.recipient, vault);
@@ -249,24 +260,31 @@ contract ShieldTimerTest is Test {
 
     function test_retiredIsTerminalAndPokePaysDebtAndBridgesHome() public {
         ShieldTimer timer = _create(1, MIN_START + FEE);
+        uint256 keep = timer.LAST_BILL();
         _lifecycle(timer, timer.STOPPED_TOPIC(), 11, 0);
         _lifecycle(timer, timer.RETIRED_TOPIC(), 11, 1);
         assertEq(timer.state(), 2);
         assertEq(timer.subscriptions(), 0);
         assertFalse(timer.running());
-        assertEq(bridge.calls(), 0);
+        assertEq(bridge.calls(), 1);
+        assertEq(bridge.recipient(), borrower);
+        assertEq(bridge.total(), MIN_START - keep);
+        assertEq(address(timer).balance, keep);
+        uint256 firstId = bridge.lastId();
 
         _lifecycle(timer, timer.ACTIVATED_TOPIC(), 12, 0);
-        _snapshot(1, 13, 0, address(timer));
         _tick(timer);
         assertEq(timer.state(), 2);
         assertEq(system.requestCount(), 0);
-        // the hub's reconcile of a retired timer already sent the REACT home (fee was paid at start)
         assertEq(bridge.calls(), 1);
-        assertEq(bridge.recipient(), borrower);
-        assertEq(bridge.total(), 2 ether);
+
+        // reconcile (or poke) sweeps the LAST_BILL left on the timer
+        _snapshot(1, 13, 0, address(timer));
+        assertEq(bridge.calls(), 2);
+        assertEq(bridge.total(), MIN_START);
         assertEq(address(timer).balance, 0);
-        uint256 firstId = bridge.lastId();
+        uint256 secondId = bridge.lastId();
+        assertNotEq(secondId, firstId);
 
         // REACT that lands without running receive (e.g. a bridge mint): debt first, refused bridge keeps it
         vm.deal(address(timer), 2 ether);
@@ -276,19 +294,19 @@ contract ShieldTimerTest is Test {
         timer.poke();
         assertEq(system.debt(address(timer)), 0);
         assertEq(address(timer).balance, 1.5 ether);
-        assertEq(bridge.calls(), 1);
+        assertEq(bridge.calls(), 2);
 
         bridge.setRefuse(false);
         timer.poke();
-        assertEq(bridge.calls(), 2);
+        assertEq(bridge.calls(), 3);
         assertEq(bridge.total(), 3.5 ether);
         assertEq(address(timer).balance, 0);
-        assertNotEq(bridge.lastId(), firstId);
+        assertNotEq(bridge.lastId(), secondId);
 
         // a late delivery with enough gas goes straight home
         (bool ok,) = address(timer).call{value: 0.5 ether}("");
         assertTrue(ok);
-        assertEq(bridge.calls(), 3);
+        assertEq(bridge.calls(), 4);
         assertEq(bridge.total(), 4 ether);
         assertEq(address(timer).balance, 0);
     }
@@ -318,6 +336,7 @@ contract ShieldTimerTest is Test {
 
     function test_deferredSweepWaitsForSubscriptionCleanup() public {
         ShieldTimer timer = _create(1, MIN_START + FEE);
+        uint256 keep = timer.LAST_BILL();
         system.setRefuseUnsubscribe(true);
         _lifecycle(timer, timer.RETIRED_TOPIC(), 11, 0);
         assertEq(timer.state(), 2);
@@ -327,9 +346,16 @@ contract ShieldTimerTest is Test {
         assertEq(bridge.calls(), 0);
 
         system.setRefuseUnsubscribe(false);
-        timer.poke();
+        _tick(timer);
         assertEq(timer.subscriptions(), 0);
+        assertEq(bridge.calls(), 1);
+        assertEq(bridge.total(), MIN_START - keep);
+        assertEq(address(timer).balance, keep);
+
+        timer.poke();
+        assertEq(bridge.calls(), 2);
         assertEq(bridge.total(), MIN_START);
+        assertEq(address(timer).balance, 0);
     }
 
     function test_lateRegistrationForRetiredVaultDefersSweep() public {
@@ -372,12 +398,52 @@ contract ShieldTimerTest is Test {
 
     function test_delayedRetirementStillWinsAfterLaterStop() public {
         ShieldTimer timer = _create(1, MIN_START + FEE);
+        uint256 keep = timer.LAST_BILL();
         _lifecycle(timer, timer.STOPPED_TOPIC(), 12, 0);
         _lifecycle(timer, timer.RETIRED_TOPIC(), 11, 2);
         assertEq(timer.state(), 2);
         assertEq(timer.lastBaseBlock(), 12);
         assertEq(timer.subscriptions(), 0);
+        assertEq(bridge.calls(), 1);
+        assertEq(bridge.total(), MIN_START - keep);
+        assertEq(address(timer).balance, keep);
+    }
+
+    function test_retiredBeforeStartPaysRegFeeAndBridgesRestKeepingLastBill() public {
+        uint256 hubBalance = address(hub).balance;
+        ShieldTimer timer = _create(1, 1.5 ether);
+        uint256 keep = timer.LAST_BILL();
+        assertFalse(timer.running());
+        assertFalse(timer.feePaid());
+
+        _lifecycle(timer, timer.RETIRED_TOPIC(), 11, 0);
+        assertTrue(timer.feePaid());
+        assertEq(address(hub).balance, hubBalance + FEE);
+        assertEq(bridge.calls(), 1);
+        assertEq(bridge.total(), 1.5 ether - keep - FEE);
+        assertEq(address(timer).balance, keep);
+
+        timer.poke();
+        assertEq(bridge.calls(), 2);
+        assertEq(bridge.total(), 1.5 ether - FEE);
+        assertEq(address(timer).balance, 0);
+    }
+
+    function test_retiredBeforeStartWithTinyBalanceWaitsForPoke() public {
+        uint256 hubBalance = address(hub).balance;
+        ShieldTimer timer = _create(1, 0.3 ether);
+        _lifecycle(timer, timer.RETIRED_TOPIC(), 11, 0);
+        assertFalse(timer.feePaid());
+        assertEq(address(hub).balance, hubBalance);
         assertEq(bridge.calls(), 0);
+        assertEq(address(timer).balance, 0.3 ether);
+
+        timer.poke();
+        assertTrue(timer.feePaid());
+        assertEq(address(hub).balance, hubBalance + FEE);
+        assertEq(bridge.calls(), 1);
+        assertEq(bridge.total(), 0.3 ether - FEE);
+        assertEq(address(timer).balance, 0);
     }
 
     function _create(uint8 state, uint256 funding) private returns (ShieldTimer timer) {

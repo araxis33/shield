@@ -2,10 +2,10 @@
 pragma solidity ^0.8.29;
 
 import {Test, Vm} from "forge-std/Test.sol";
-import {ShieldFactory, IReactBridge} from "../src/ShieldFactory.sol";
+import {ShieldFactory} from "../src/ShieldFactory.sol";
 import {ShieldTimerHub} from "../src/ShieldTimerHub.sol";
 import {IReactiveBridge} from "../src/ShieldTimer.sol";
-import {ShieldVault, ISpoke, IGiver, IERC20, ISugarHelper, ICLFactory} from "../src/ShieldVault.sol";
+import {ShieldVault, IReactBridge, ISpoke, IGiver, IERC20, ISugarHelper, ICLFactory} from "../src/ShieldVault.sol";
 
 interface IProxyReserves {
     function reserves(address) external view returns (uint256);
@@ -73,7 +73,8 @@ contract FactoryForkTest is Test {
             react: IERC20(REACT),
             bridge: IReactBridge(BRIDGE),
             router: ROUTER,
-            minCheckReserve: 0.0005 ether
+            minCheckReserve: 0.0005 ether,
+            minReact: 5 ether
         });
         deployCodeTo("ShieldFactory.sol:ShieldFactory", abi.encode(c, ids, pools), AT);
         // a contract deployed on Base starts at nonce 1 (EIP-161); deployCodeTo leaves 0
@@ -133,7 +134,7 @@ contract FactoryForkTest is Test {
                 assertFalse(sawBridge);
                 assertEq(entry.topics.length, 4);
                 (address sender, address recipient) = abi.decode(entry.data, (address, address));
-                assertEq(sender, AT);
+                assertEq(sender, vault, "bridge sender is the borrower's vault");
                 assertEq(recipient, timer, "bridge recipient is the personal timer");
                 bridged = uint256(entry.topics[3]);
                 sawBridge = true;
@@ -173,8 +174,12 @@ contract FactoryForkTest is Test {
 
         uint256 bridged = _assertCreateLogs(logs, address(v), timer);
         emit log_named_decimal_uint("REACT bridged to timer", bridged, 18);
+        assertEq(f.MIN_REACT(), 5 ether);
+        assertGe(bridged, f.MIN_REACT());
         assertEq(IERC20(REACT).balanceOf(AT), 0);
+        assertEq(IERC20(REACT).balanceOf(address(v)), 0);
         assertEq(IERC20(REACT).allowance(AT, BRIDGE), 0);
+        assertEq(IERC20(REACT).allowance(address(v), BRIDGE), 0);
         assertEq(AT.balance, 0, "factory ETH balance");
         uint256 spent = ethBefore - BORROWER.balance;
         emit log_named_decimal_uint("ETH spent (reserve + swap + bridge fee)", spent, 18);
@@ -347,5 +352,89 @@ contract FactoryForkTest is Test {
         assertEq(IERC20(USDC).balanceOf(BORROWER), 5e6);
         assertEq(f.nextVault(), predicted);
         assertEq(predicted.code.length, 0);
+    }
+
+    function test_activeCreateWithoutReactRejected() public {
+        vm.prank(BORROWER);
+        vm.expectRevert(ShieldFactory.TooLittleEth.selector);
+        f.create{value: 0.0005 ether}(_rule(), 2e6, 0, 0.0005 ether, 0, "", 0);
+    }
+
+    function test_minReactEnforcedInCreateAndFundChecks() public {
+        uint256[] memory ids = new uint256[](1);
+        address[] memory pools = new address[](1);
+        ids[0] = NVDA_RESERVE;
+        pools[0] = NVDA_POOL;
+        ShieldFactory.Config memory c = ShieldFactory.Config({
+            spoke: ISpoke(SPOKE),
+            giver: IGiver(GIVER),
+            usdc: IERC20(USDC),
+            sugar: ISugarHelper(SUGAR),
+            clFactory: ICLFactory(CL_FACTORY),
+            callbackProxy: PROXY,
+            hub: address(hub),
+            timerCodeHash: hub.timerCodeHash(),
+            feedReserve: NVDA_RESERVE,
+            minPoolLiquidity: 1e12,
+            react: IERC20(REACT),
+            bridge: IReactBridge(BRIDGE),
+            router: ROUTER,
+            minCheckReserve: 0.0005 ether,
+            minReact: 1_000_000 ether
+        });
+        address strictAddr = address(0x5000000000000000000000000000000000000f02);
+        deployCodeTo("ShieldFactory.sol:ShieldFactory", abi.encode(c, ids, pools), strictAddr);
+        vm.setNonce(strictAddr, 1);
+        ShieldFactory strict = ShieldFactory(payable(strictAddr));
+
+        vm.prank(BORROWER);
+        vm.expectPartialRevert(ShieldFactory.TooLittleReact.selector);
+        strict.create{value: 0.0007 ether}(_rule(), 2e6, 0, 0.0005 ether, 0.0001 ether, swapData, 0);
+
+        ShieldVault.Rule memory paused;
+        vm.prank(BORROWER);
+        address pausedVault = strict.create{value: 0.0005 ether}(paused, 0, 0, 0.0005 ether, 0, "", 0);
+
+        vm.expectPartialRevert(ShieldFactory.TooLittleReact.selector);
+        strict.fundChecks{value: 0.0002 ether}(pausedVault, 0.0001 ether, swapData, 0);
+    }
+
+    function test_fundChecksBridgesFromVaultAndTakeReactRecoversRejectedDelivery() public {
+        (ShieldVault v,) = _create();
+        address timer = hub.timerAddress(address(v));
+        address payer = makeAddr("helper");
+        vm.deal(payer, 1 ether);
+        uint256 payerBefore = payer.balance;
+
+        vm.recordLogs();
+        vm.prank(payer);
+        f.fundChecks{value: 0.0003 ether}(address(v), 0.0001 ether, swapData, minReact);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+
+        bool sawBridge;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter == BRIDGE && logs[i].topics.length > 0 && logs[i].topics[0] == INITIAL_MESSAGE) {
+                (address sender, address recipient) = abi.decode(logs[i].data, (address, address));
+                assertEq(sender, address(v), "fundChecks bridge sender is the vault");
+                assertEq(recipient, timer);
+                sawBridge = true;
+            }
+        }
+        assertTrue(sawBridge);
+        assertEq(address(v).balance, 0.0005 ether, "vault ETH reserve unchanged by fundChecks");
+        assertLt(payerBefore - payer.balance, 0.0003 ether, "unused bridge fee refunded to payer");
+        assertEq(IERC20(REACT).balanceOf(AT), 0);
+        assertEq(IERC20(REACT).balanceOf(address(v)), 0);
+
+        // Simulate DeliveryRejection returning REACT to the vault
+        deal(REACT, address(v), 3 ether);
+        vm.prank(BORROWER);
+        v.stopAndWithdraw();
+        uint256 borrowerReactBefore = IERC20(REACT).balanceOf(BORROWER);
+        vm.prank(BORROWER);
+        uint256 recovered = v.takeReact();
+        assertEq(recovered, 3 ether);
+        assertEq(IERC20(REACT).balanceOf(BORROWER) - borrowerReactBefore, 3 ether);
+        assertEq(IERC20(REACT).balanceOf(address(v)), 0);
     }
 }
