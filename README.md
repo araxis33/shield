@@ -74,7 +74,7 @@ The page also works without a vault:
 - The vault's closed-market window is fixed (Fri 20:00 – Mon 01:30 UTC). US holidays and daylight-saving shifts are not handled yet; a stale feed outside the window is treated as a data fault and nothing is repaid.
 - On the page, a stock without an Aero pool, or whose pool is more than 15 % away from Aave, is stressed at Aave's price only, and the page says so next to the amount. The vault has no 15 % filter: it skips a pool only when its liquidity is too low or its TWAP cannot be read.
 - The stress line is a scenario, not a forecast. Not financial advice.
-- Shield never trades: it does not buy, sell or swap stocks or any other token. It only repays the borrower's own USDC debt on Aave: by hand from the borrower's wallet, automatically from the borrower's own reserve in the vault.
+- Shield never trades stocks or USDC: it only repays the borrower's own USDC debt on Aave: by hand from the borrower's wallet, automatically from the borrower's own reserve in the vault. Its one swap (v2) is the small ETH → REACT purchase, set when the borrower creates or tops up the vault, that pays the timer's checks on Reactive Network.
 - An independent project. Not affiliated with or endorsed by Base, Coinbase, Aave, Aero, Reactive Network or any stock issuer. Holding a tokenized stock gives no shareholder rights through Shield.
 - You are responsible for using it within the laws that apply to you, including lending rules. The contracts are unaudited; use small amounts.
 - The public RPC (`mainnet.base.org`) can be busy; reads retry, a failed read shows nothing rather than a wrong number.
