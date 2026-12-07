@@ -5,3 +5,5 @@ research/aave_logs.json
 .demo-anvil.log
 .live-state
 .env.live
+.live-state*
+.rehearse*
