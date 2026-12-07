@@ -231,18 +231,21 @@ contract ShieldTimer is AbstractReactive {
             return;
         }
 
+        // Retired first: an exit must never be missed because the gas ran out on a later subscription.
+        _trySubscription(RETIRED_SUB, true);
         _trySubscription(STOPPED_SUB, true);
         _trySubscription(ACTIVATED_SUB, true);
-        _trySubscription(RETIRED_SUB, true);
         _trySubscription(WITHDRAWER_SUB, true);
         if (!_settleDebt()) return;
-        // The hub paid for this clone: it is repaid as soon as REACT is here, paused or not.
-        _payFeeFrom(address(this).balance);
+        // The hub paid for this clone: it is repaid as soon as REACT is here, paused or not,
+        // always leaving LAST_BILL so the bill for this reaction never puts the timer in debt.
+        uint256 bal = address(this).balance;
+        _payFeeFrom(bal > LAST_BILL ? bal - LAST_BILL : 0);
         if (state != 1 || running() || subscriptions != LIFECYCLE_SUBS || !feePaid()) return;
-        if (address(this).balance < minStart || gasleft() < SUB_GAS + FINISH_GAS) return;
+        if (address(this).balance < minStart) return;
 
-        _setSubscription(CRON_SUB, true);
-        emit Started();
+        _trySubscription(CRON_SUB, true);
+        if (running()) emit Started();
     }
 
     function _settleDebt() internal returns (bool) {
@@ -312,7 +315,12 @@ contract ShieldTimer is AbstractReactive {
 
         if (log_.chainId != block.chainid || log_.contractAddress != CRON || log_.topic0 != CRON_TOPIC) return;
         if (state == 2) {
-            if (retries < MAX_RETRIES) ++retries;
+            if (retries >= MAX_RETRIES) {
+                // retries used up: only drop subscriptions, no more bridge attempts paid by Cron ticks
+                _cleanup(LAST_BILL);
+                return;
+            }
+            ++retries;
             if (_canReturn(LAST_BILL) || subscriptions != 0) _retireStep(LAST_BILL);
             return;
         }

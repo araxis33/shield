@@ -532,14 +532,16 @@ contract ShieldTimerTest is Test {
         assertEq(bridge.total(), 1.5 ether - FEE);
         assertEq(address(timer).balance, 0);
 
-        // 2) Small balance (0.3 ether): the fee is repaid on arrival, the 0.05 left stays under LAST_BILL until poke
+        // 2) Small balance (0.3 ether): on arrival the fee is paid from what is above LAST_BILL (0.2),
+        //    the rest of it (0.05) and the 0.05 left over go out on poke
         address v2 = makeAddr("v2");
         ShieldTimer t2 = _createFor(v2, borrower, 1, 0.3 ether);
-        assertEq(t2.feePaidAmount(), FEE);
+        assertEq(t2.feePaidAmount(), 0.2 ether);
+        assertEq(address(t2).balance, keep);
         _lifecycleOn(t2, v2, t2.RETIRED_TOPIC(), 11, 0);
-        assertEq(address(hub).balance, hubBalance + 2 * FEE);
+        assertEq(address(hub).balance, hubBalance + FEE + 0.2 ether);
         assertEq(bridge.calls(), 2);
-        assertEq(address(t2).balance, 0.05 ether);
+        assertEq(address(t2).balance, keep);
 
         t2.poke();
         assertEq(t2.feePaidAmount(), FEE);
@@ -552,7 +554,7 @@ contract ShieldTimerTest is Test {
         // 3) borrowerWithdraw pays regFee under the exact same waterfall even on tiny balance (0.18 < 0.25)
         address v3 = makeAddr("v3");
         ShieldTimer t3 = _createFor(v3, borrower, 1, 0.18 ether);
-        assertEq(t3.feePaidAmount(), 0.18 ether); // partial fee, same waterfall
+        assertEq(t3.feePaidAmount(), 0.08 ether); // partial fee above LAST_BILL, same waterfall
         bridge.setRefuse(true);
         _lifecycleOn(t3, v3, t3.RETIRED_TOPIC(), 11, 0);
         address payable to = payable(makeAddr("to3"));
@@ -654,6 +656,56 @@ contract ShieldTimerTest is Test {
         t2.poke();
         assertEq(address(t2).balance, 0);
         assertEq(t2.subscriptions(), 0);
+    }
+
+    function test_exhaustedRetriesNeverCallBridgeEvenIfUnsubscribeFails() public {
+        ShieldTimer timer = _create(1, MIN_START + FEE);
+        bridge.setRefuse(true);
+        _lifecycle(timer, timer.RETIRED_TOPIC(), 11, 0);
+        system.setRefuseUnsubscribe(true);
+        for (uint256 i; i < timer.MAX_RETRIES(); ++i) {
+            _tick(timer);
+        }
+        bridge.setRefuse(false);
+        // cron could not be dropped, yet further ticks no longer try the bridge
+        _tick(timer);
+        _tick(timer);
+        assertEq(bridge.calls(), 0);
+        assertTrue(system.subscribed(address(timer), CRON_TOPIC));
+        // once unsubscribe works again the next tick drops Cron; manual poke still takes the REACT home
+        system.setRefuseUnsubscribe(false);
+        _tick(timer);
+        assertFalse(system.subscribed(address(timer), CRON_TOPIC));
+        assertEq(bridge.calls(), 0);
+        timer.poke();
+        assertEq(bridge.calls(), 1);
+        assertEq(address(timer).balance, 0);
+    }
+
+    function test_activationNeverSpendsTheReactionBillOnTheFee() public {
+        // exactly the fee is here: it must not all go to the hub, LAST_BILL stays for the reaction's bill
+        ShieldTimer timer = _create(0, FEE);
+        assertEq(address(timer).balance, timer.LAST_BILL());
+        assertEq(timer.feePaidAmount(), FEE - timer.LAST_BILL());
+        _lifecycle(timer, timer.ACTIVATED_TOPIC(), 11, 0);
+        assertEq(address(timer).balance, timer.LAST_BILL());
+        // Retired is subscribed first, so an exit is still seen
+        assertTrue(system.subscribed(address(timer), timer.RETIRED_TOPIC()));
+    }
+
+    function test_refusedCronSubscriptionKeepsEarlierSteps() public {
+        uint256 hubBalance = address(hub).balance;
+        ShieldTimer timer = _create(0, MIN_START + FEE);
+        assertEq(address(hub).balance, hubBalance + FEE);
+        // make only the Cron subscribe fail: lifecycle subs exist, the next subscribe (Cron) is refused
+        vm.mockCallRevert(SYSTEM, abi.encodeWithSelector(MockShieldTimerSystem.subscribe.selector, block.chainid), "");
+        _lifecycle(timer, timer.ACTIVATED_TOPIC(), 11, 0);
+        assertFalse(timer.running());
+        assertEq(timer.subscriptions(), 23); // Stopped | Activated | Retired | Withdrawer, no Cron
+        assertEq(address(hub).balance, hubBalance + FEE);
+        vm.clearMockedCalls();
+        timer.poke();
+        assertTrue(timer.running());
     }
 
     function test_worstCaseGasFitsReactiveCapAndResumes() public {
