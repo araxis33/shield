@@ -10,6 +10,19 @@ interface ICallbackProxy {
     function depositTo(address callbackContract) external payable;
 }
 
+/// @dev Base wrapped REACT to native REACT.
+interface IReactBridge {
+    function bridge(uint256 uniqueish, address recipient, uint256 amount) external payable;
+    function gas_fee() external view returns (uint256);
+}
+
+/// @dev What the vault reads from the factory that deployed it.
+interface IShieldFactory {
+    function REACT() external view returns (IERC20);
+    function BRIDGE() external view returns (IReactBridge);
+    function HUB() external view returns (address);
+}
+
 interface ISpoke {
     struct Reserve {
         address underlying;
@@ -169,11 +182,19 @@ contract ShieldVault is AbstractCallback {
     Rule public rule;
     uint256 private locked = 1;
     bool public initialized;
+    bool public retired;
+    uint256 private bridgeNonce;
+    address public withdrawer;
 
     event Deposited(uint256 amount);
     event Withdrawn(uint256 amount);
     event Activated(Rule rule, uint256 budget);
     event Stopped();
+    event Retired();
+    event ReserveWithdrawn(uint256 amount, uint256 debtPaid);
+    event FeeKept(uint256 amount);
+    event ReactTaken(uint256 amount);
+    event WithdrawerSet(address indexed withdrawer);
     event Protected(address indexed user, uint256 spent, uint256 stressHFBefore, uint256 nativeHFAfter, bool aeroDriven);
     event Skipped(Status status);
 
@@ -186,6 +207,7 @@ contract ShieldVault is AbstractCallback {
     error BadPool(uint256 reserveId);
     error Insufficient();
     error NotFactory();
+    error IsRetired();
 
     modifier onlyUser() {
         if (msg.sender != USER) revert NotUser();
@@ -208,19 +230,20 @@ contract ShieldVault is AbstractCallback {
         ISugarHelper sugar_,
         ICLFactory factory_,
         address callbackProxy_,
-        address reactive_,
+        address timer_,
         address user_,
         uint256 feedReserve_,
         uint128 minPoolLiquidity_,
         uint256[] memory reserves_,
         address[] memory pools_
-    ) payable AbstractCallback(IPayable(payable(callbackProxy_)), reactive_) {
+    ) payable AbstractCallback(IPayable(payable(callbackProxy_)), timer_) {
         SPOKE = spoke_;
         ORACLE = IAaveOracle(spoke_.ORACLE());
         GIVER = giver_;
         USDC = usdc_;
         SUGAR = sugar_;
         USER = user_;
+        withdrawer = user_;
         FEED_RESERVE = feedReserve_;
         MIN_POOL_LIQUIDITY = minPoolLiquidity_;
         FACTORY = msg.sender;
@@ -243,7 +266,8 @@ contract ShieldVault is AbstractCallback {
             usdc0[p] = u0;
             stockDec[p] = res.decimals;
         }
-        if (msg.value != 0) ICallbackProxy(callbackProxy_).depositTo{value: msg.value}(address(this));
+        // the check reserve stays on this vault's own balance: the callback proxy takes only what checks cost
+        // (pay / debt), and the borrower can take the rest back any time (withdrawReserve, stopAndWithdraw)
     }
 
     // ------------------------------------------------------------------ factory, once
@@ -262,9 +286,99 @@ contract ShieldVault is AbstractCallback {
         if (r.triggerHF != 0) _activate(r, budget_);
     }
 
-    /// @notice Anyone may add ETH to this vault's callback reserve (pays the Base gas of timer checks).
+    /// @notice Anyone may add ETH to this vault's check reserve (pays the Base gas of timer checks).
+    ///         It stays on this vault; what the callback proxy is owed is settled from it first.
     function topUpChecks() external payable {
-        ICallbackProxy(address(_SERVICE_PROVIDER)).depositTo{value: msg.value}(address(this));
+        _settle();
+    }
+
+    /// @dev Pays what the callback proxy is owed: in full when the balance covers it, otherwise all of the balance
+    ///      through depositTo (the proxy credits it against the debt), so checks resume as soon as possible.
+    function _settle() internal {
+        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
+        if (debt == 0) return;
+        uint256 bal = address(this).balance;
+        if (bal >= debt) _coverDebt();
+        else if (bal != 0) ICallbackProxy(address(_SERVICE_PROVIDER)).depositTo{value: bal}(address(this));
+    }
+
+    /// @notice The borrower takes ETH of the check reserve back to `to` (any address: a wallet that refuses ETH
+    ///         still gets it out), after what the callback proxy is owed is settled. type(uint256).max = all that is free.
+    function withdrawReserve(uint256 amount, address payable to) external onlyUser nonReentrant {
+        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
+        _settle();
+        if (amount == type(uint256).max) amount = address(this).balance;
+        _pay(to, amount);
+        emit ReserveWithdrawn(amount, debt);
+    }
+
+    /// @dev Called by the vault on itself from stopAndWithdraw, with capped gas: its failure never undoes the exit.
+    function exitReserve() external {
+        if (msg.sender != address(this)) revert NotUser();
+        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
+        _settle();
+        uint256 eth = address(this).balance;
+        if (eth == 0) return;
+        _pay(payable(USER), eth);
+        emit ReserveWithdrawn(eth, debt);
+    }
+
+    /// @notice Bridges `amount` of REACT held by this vault to its personal timer on Reactive Network, with msg.value
+    ///         as the bridge fee (the bridge returns any excess to its payer, or to this reserve if the payer
+    ///         refuses ETH). A failed Reactive delivery returns REACT to this vault, where `takeReact` recovers it.
+    function sendToClock(uint256 amount) external payable nonReentrant {
+        if (msg.sender != FACTORY && msg.sender != USER) revert NotUser();
+        if (retired) revert IsRetired();
+        _bridgeReact(_CALLBACK_SENDER, amount);
+    }
+
+    /// @notice Bridges `amount` of REACT held by this vault to `ShieldTimerHub` on Reactive Network to cover an announce.
+    function sendToHub(uint256 amount) external payable nonReentrant {
+        if (msg.sender != FACTORY) revert NotFactory();
+        _bridgeReact(IShieldFactory(FACTORY).HUB(), amount);
+    }
+
+    function _react() private view returns (IERC20 r) {
+        r = IShieldFactory(FACTORY).REACT();
+        if (address(r) == address(USDC)) revert BadPool(USDC_RESERVE);
+    }
+
+    function _bridgeReact(address recipient, uint256 amount) internal {
+        IERC20 react = _react();
+        IReactBridge bridge = IShieldFactory(FACTORY).BRIDGE();
+        if (amount == 0 || recipient == address(0) || react.balanceOf(address(this)) < amount) {
+            revert Insufficient();
+        }
+        uint256 ethBefore = address(this).balance - msg.value;
+        if (!react.approve(address(bridge), amount)) revert TransferFailed();
+        bridge.bridge{value: msg.value}(
+            uint256(keccak256(abi.encode(address(this), ++bridgeNonce))), recipient, amount
+        );
+        if (react.allowance(address(this), address(bridge)) != 0) revert TransferFailed();
+        uint256 extra = address(this).balance - ethBefore;
+        if (extra != 0) {
+            (bool ok,) = payable(msg.sender).call{value: extra, gas: 50_000}("");
+            if (!ok) emit FeeKept(extra);
+        }
+    }
+
+    /// @notice Returns any REACT held by this vault (e.g. after a failed bridge delivery) to the borrower.
+    function takeReact() external onlyUser nonReentrant returns (uint256 amount) {
+        IERC20 react = _react();
+        amount = react.balanceOf(address(this));
+        if (amount != 0) {
+            if (!react.transfer(USER, amount)) revert TransferFailed();
+            emit ReactTaken(amount);
+        }
+    }
+
+    /// @notice Sets the address authorized to call emergency `borrowerWithdraw` on the Reactive personal timer.
+    ///         Allows smart-wallet borrowers on Base to designate an EOA on Reactive Network without the bridge.
+    function setWithdrawer(address withdrawer_) external onlyUser {
+        if (withdrawer_ == address(0)) revert BadRule();
+        // emitted even when unchanged, so the owner can resync a timer that missed the update
+        withdrawer = withdrawer_;
+        emit WithdrawerSet(withdrawer_);
     }
 
     // ------------------------------------------------------------------ borrower
@@ -290,6 +404,7 @@ contract ShieldVault is AbstractCallback {
     }
 
     function _activate(Rule calldata r, uint256 budget_) internal {
+        if (retired) revert IsRetired();
         if (
             r.triggerHF < 1e18 || r.targetHF <= r.triggerHF || r.targetHF > 3e18 || r.cooldown < MIN_COOLDOWN
                 || r.haircutBps > 2000 || r.maxRepay < MIN_REPAY || r.maxAeroRepay > r.maxRepay
@@ -301,13 +416,21 @@ contract ShieldVault is AbstractCallback {
     }
 
     function stop() external onlyUser nonReentrant {
+        // already paused or retired: no new Stopped log, so no paid reaction on Reactive
+        if (!active || retired) return;
         _stop();
     }
 
-    /// @notice Switch off and take the whole reserve back. A repay already sent to the network may still land first.
+    /// @notice Permanently stops the automaton and returns the whole USDC reserve and the free ETH check reserve.
     function stopAndWithdraw() external onlyUser nonReentrant {
+        if (retired) return;
         _stop();
         _withdraw(reserve);
+        // the ETH reserve comes back too, best effort with its own gas: a debt, a failing proxy or a wallet that
+        // refuses ETH never undoes the USDC exit (what stays here is taken later with withdrawReserve)
+        try this.exitReserve{gas: 120_000}() {} catch {}
+        retired = true;
+        emit Retired();
     }
 
     function _stop() internal {
@@ -335,6 +458,10 @@ contract ShieldVault is AbstractCallback {
 
     /// @notice Reactive Network timer. A quiet tick logs why it did nothing instead of reverting.
     function protectByReactive(address rvm) external onlyServiceProvider onlyCallbackSender(rvm) nonReentrant {
+        if (retired) {
+            emit Retired();
+            return;
+        }
         (Status st,) = _run();
         if (st != Status.Repaid) emit Skipped(st);
     }
