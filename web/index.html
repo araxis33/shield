@@ -38,7 +38,9 @@ th{font-weight:600;color:var(--dim);font-size:12px}
 a{color:var(--blue)}
 ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
 @media (max-width:560px){.big{grid-template-columns:1fr 1fr}}
+button.ghost:not(:disabled){border-color:var(--blue);color:var(--blue)}
 </style>
+<link rel="stylesheet" href="https://deftools.xyz/press.css">
 </head>
 <body>
 <main>
@@ -203,6 +205,8 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
     lastProtect: "0x8bdfcb59", deposit: "0xb6b55f25", activate: "0xcc01fb5b", stopAndWithdraw: "0x4b70c2f2", user: "0x81e167cf", usdc: "0x89a30271", spoke: "0x5c94327c", giver: "0x08bd6e7e", rule: "0x25e3d522",
   };
   const el = (id) => document.getElementById(id);
+  // the pressed button shows it is working (a spinner from the press styles) until its action ends
+  const busyBtn = (id, on) => { const b = el(id); if (b) b.classList.toggle("is-busy", on); };
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const word = (v) => BigInt.asUintN(256, BigInt(v)).toString(16).padStart(64, "0");
   const addr = (a) => a.toLowerCase().replace("0x", "").padStart(64, "0");
@@ -467,7 +471,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
     if (!isAddr(a)) { st.epoch++; st.data = null; el("view").hidden = true; el("fix").hidden = true; el("auto").hidden = true; status("st-read", "Paste a full 0x address.", true); return; }
     if (st.busy) return; // a read is running: it finishes for the address in the field (a second click must not make it stale)
     st.epoch++; // any operation started for an earlier snapshot is now stale
-    st.busy = true; el("check").disabled = true;
+    st.busy = true; el("check").disabled = true; busyBtn("check", true);
     status("st-read", "Reading the position on Base…");
     try {
       if ((await rpc("eth_chainId", [])) !== CHAIN) throw new Error("The node is not on Base.");
@@ -485,7 +489,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
       status("st-read", "Could not read the position, nothing is shown: " + esc(e.message), true);
       try { await refreshAuto(a); } catch (e2) {}
       try { await refreshV2(a); } catch (e2) {}
-    } finally { st.busy = false; el("check").disabled = false; if (st.auto && !el("auto").hidden) renderAuto(st.auto); if (st.v2 && !el("v2").hidden) renderV2(st.v2); }
+    } finally { st.busy = false; el("check").disabled = false; busyBtn("check", false); if (st.auto && !el("auto").hidden) renderAuto(st.auto); if (st.v2 && !el("v2").hidden) renderV2(st.v2); }
   }
 
   // ---- wallet ----
@@ -717,12 +721,12 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
   }
   [1, 2, 3, 4].forEach((n) => el("b" + n).addEventListener("click", async () => {
     if (st.busy) return;
-    st.busy = true; if (st.auto) renderAuto(st.auto);
+    st.busy = true; busyBtn("b" + n, true); if (st.auto) renderAuto(st.auto);
     try { await autoStep(n); }
     catch (e) {
       const m = /rejected|denied/i.test(e.message || "") ? "Cancelled in the wallet. That step was not sent." : e.message;
       status("st-auto", e.html ? m : esc(m), true);
-    } finally { st.busy = false; if (st.auto) renderAuto(st.auto); }
+    } finally { st.busy = false; busyBtn("b" + n, false); if (st.auto) renderAuto(st.auto); }
   }));
 
   // ---- automatic protection v2: any borrower makes their own vault through the Shield factory; the factory buys
@@ -1001,12 +1005,12 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
   }
   ["nb1", "nb2", "nb3", "vb1", "vb2", "vb3", "vb4", "vb5", "vb6", "vb7", "vb8", "vb9"].forEach((id) => el(id).addEventListener("click", async () => {
     if (st.busy) return;
-    st.busy = true; if (st.v2) renderV2(st.v2);
+    st.busy = true; busyBtn(id, true); if (st.v2) renderV2(st.v2);
     try { await v2Step(id); }
     catch (e) {
       const m = /rejected|denied/i.test(e.message || "") ? "Cancelled in the wallet. That step was not sent." : e.message;
       status("st-v2", e.html ? m : esc(m), true);
-    } finally { st.busy = false; if (st.v2) renderV2(st.v2); }
+    } finally { st.busy = false; busyBtn(id, false); if (st.v2) renderV2(st.v2); }
   }));
   ["namt", "ntrig", "ntarget"].forEach((id) => el(id).addEventListener("input", () => { if (st.v2) renderV2(st.v2); }));
 
@@ -1020,16 +1024,16 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
     renderRepayButton();
   });
   el("gap").addEventListener("change", () => { if (st.data) renderFix(); });
-  el("connect").addEventListener("click", () => connect().catch((e) => status("st-read", esc(/rejected|denied/i.test(e.message || "") ? "Cancelled in the wallet." : e.message), true)));
+  el("connect").addEventListener("click", () => { busyBtn("connect", true); connect().catch((e) => status("st-read", esc(/rejected|denied/i.test(e.message || "") ? "Cancelled in the wallet." : e.message), true)).finally(() => busyBtn("connect", false)); });
   el("repay").addEventListener("click", async () => {
     if (st.busy) return;
     if (!st.account) { connect().catch((e) => status("st-repay", esc(e.message), true)); return; }
-    st.busy = true; el("repay").disabled = true; el("gap").disabled = true; // the gap stays as signed for
+    st.busy = true; el("repay").disabled = true; el("gap").disabled = true; busyBtn("repay", true); // the gap stays as signed for
     try { await repay(); }
     catch (e) {
       const m = (/rejected|denied/i.test(e.message || "") ? "Cancelled in the wallet. That step was not sent." : e.message) + (e.note || "");
       status("st-repay", e.html ? m : esc(m), true);
-    } finally { st.busy = false; el("gap").disabled = false; renderRepayButton(); }
+    } finally { st.busy = false; el("gap").disabled = false; busyBtn("repay", false); renderRepayButton(); }
   });
   const p = provider();
   if (p && p.on) {

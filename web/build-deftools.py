@@ -15,17 +15,20 @@ sub('const VAULTS = { "0x2ab08a231389fd6c1cb368769ae5ba3f999209e4": "0xea7f8aa81
 # hero and section buttons: connect, read the loan, then go to My protection
 sub('  el("check").addEventListener("click", check);', '''  el("check").addEventListener("click", check);
   // Protect my loan: always shows the connected wallet's own protection, never an address typed earlier
-  const goProtect = async () => {
+  const goProtect = async (ev) => {
     if (st.goBusy) return;
     st.goBusy = true;
+    const btn = ev && ev.currentTarget; if (btn) btn.classList.add("is-busy");
     try {
       if (!st.account) await connect();
       while (st.busy) await new Promise((res) => setTimeout(res, 200)); // let a read already running finish
       const me = st.account.toLowerCase();
       if (el("addr").value.trim().toLowerCase() !== me || !st.v2 || st.v2.user !== me) { el("addr").value = st.account; await check(); }
     } catch (e) { status("st-v2", esc(/rejected|denied/i.test(e.message || "") ? "Cancelled in the wallet." : e.message), true); }
-    finally { st.goBusy = false; }
+    finally { st.goBusy = false; if (btn) btn.classList.remove("is-busy"); }
     const h = el("protect-title");
+    const card = el("v2").hidden ? el("protectHint") : el("v2");
+    card.classList.remove("press-flash"); void card.offsetWidth; card.classList.add("press-flash"); // the panel the press took you to flashes once
     h.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
     h.focus({ preventScroll: true });
   };
@@ -93,6 +96,7 @@ button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; min-height: 44px; padding: .5rem .85rem; border: 1px solid var(--edge); border-radius: 10px; background: var(--card); color: var(--text); font-weight: 700; line-height: 1.25; }
 button:not(.ghost) { background: var(--blue); border-color: transparent; color: #070c16; }
 button:disabled { opacity: .55; cursor: default; }
+button.ghost:not(:disabled) { border-color: var(--blue); color: var(--blue-text); }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
 input, select { min-height: 44px; min-width: 0; padding: .45rem .6rem; border: 1px solid var(--edge); border-radius: 9px; background: var(--tile); }
 .wrap { width: min(1080px, calc(100% - 32px)); margin-inline: auto; }
@@ -166,6 +170,7 @@ details > :not(summary) { margin: .75rem .85rem; }
   .hero-art { display: none; }
 }
 </style>
+<link rel="stylesheet" href="/press.css">
 </head>
 <body>
 <svg width="0" height="0" aria-hidden="true" style="position:absolute" xmlns="http://www.w3.org/2000/svg">
