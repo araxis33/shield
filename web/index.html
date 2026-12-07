@@ -134,7 +134,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
         <p class="dim">Stop and take everything back ends this vault for good: the USDC reserve and the ETH come back to your wallet at once, and your timer sends what is left of its REACT home to your wallet on Base by bridge. Take REACT collects any REACT sitting on the vault itself, such as a top-up the bridge could not deliver. If the ETH cannot come back at once, it waits on the vault for Take the ETH back. To protect the loan again later, create a new vault here once the old one is empty.</p>
       </details>
     </div>
-    <div id="st-v2" class="status"></div>
+    <div id="st-v2" class="status" role="status" aria-live="polite"></div>
   </section>
 
   <section class="card" id="auto" hidden>
@@ -889,15 +889,18 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
     st.v2 = null; el("v2").hidden = !user;
     ["nb1", "nb2", "nb3", "vb1", "vb2", "vb3", "vb4", "vb5", "vb6", "vb7", "vb8", "vb9"].forEach((id) => (el(id).disabled = true));
     if (!user) return;
-    const epoch = st.epoch;
+    const req = st.v2req = (st.v2req || 0) + 1; // the latest read wins; a wallet switch does not make it stale (it reads an address, not an account)
     el("v2new").hidden = true; el("v2have").hidden = true;
     status("st-v2", "Reading your protection on Base and Reactive Network…");
     try {
       const a = await readV2(user);
-      if (epoch !== st.epoch || el("addr").value.trim().toLowerCase() !== user) return;
+      if (req !== st.v2req || el("addr").value.trim().toLowerCase() !== user) return;
       if (/^Reading your protection/.test(el("st-v2").textContent)) status("st-v2", "");
       st.v2 = a; renderV2(a);
-    } catch (e) { el("v2new").hidden = true; el("v2have").hidden = true; status("st-v2", "Could not read Shield on Base: " + esc(e.message), true); }
+    } catch (e) {
+      if (req !== st.v2req || el("addr").value.trim().toLowerCase() !== user) return;
+      el("v2new").hidden = true; el("v2have").hidden = true; status("st-v2", "Could not read Shield on Base: " + esc(e.message), true);
+    }
   }
 
   async function v2Step(which) {
@@ -973,7 +976,9 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
       if (target > 3n * WAD) throw new Error("The target can be at most 3.00.");
       if (!a.active) throw new Error("Resume the protection first.");
       const r = Object.assign({}, a.rule, { trigger, target, budget: a.budget });
-      status("st-v2", "Signature 1 of 1: change the rule to repay under " + hfText(trigger) + " and bring it back to " + hfText(target) + ". Reserve, the most a repay may spend (" + usdc6(a.rule.maxRepay) + " USDC) and the budget (" + usdc6(a.budget) + " USDC) stay as they are.");
+      let next = a.rule.maxRepay; if (a.reserve < next) next = a.reserve; if (a.budget < next) next = a.budget;
+      status("st-v2", "Signature 1 of 1: repay under " + hfText(trigger) + ", bringing it back to " + hfText(target) + ". The most one repay may spend stays " + usdc6(a.rule.maxRepay) + " USDC; the budget is written again as " + usdc6(a.budget) + " USDC (what it is now; a repay landing while you sign is counted again). " +
+        (next >= MIN_REPAY ? "If your health factor under stress is under the new trigger, the next check may repay up to " + usdc6(next) + " USDC." : "With under 1.00 USDC to spend, no repay can happen until you add to the reserve."));
       done = (await sendTx(op, a.vault, VSEL.activate + ruleWords(r) + word(r.budget), "rule change")).link;
     } else if (which === "vb8") {
       const r = Object.assign({}, a.rule, { budget: a.reserve });

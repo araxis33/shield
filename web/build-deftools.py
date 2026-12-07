@@ -14,10 +14,20 @@ def sub(a, b):
 sub('const VAULTS = { "0x2ab08a231389fd6c1cb368769ae5ba3f999209e4": "0xea7f8aa81de0e6eb798467fd6136c192080308f5" };', "const VAULTS = {};")
 # hero and section buttons: connect, read the loan, then go to My protection
 sub('  el("check").addEventListener("click", check);', '''  el("check").addEventListener("click", check);
+  // Protect my loan: always shows the connected wallet's own protection, never an address typed earlier
   const goProtect = async () => {
-    try { if (!st.account) await connect(); else if (!st.data) await check(); }
-    catch (e) { status("st-read", esc(/rejected|denied/i.test(e.message || "") ? "Cancelled in the wallet." : e.message), true); }
-    el("protect").scrollIntoView({ behavior: "smooth", block: "start" });
+    if (st.goBusy) return;
+    st.goBusy = true;
+    try {
+      if (!st.account) await connect();
+      while (st.busy) await new Promise((res) => setTimeout(res, 200)); // let a read already running finish
+      const me = st.account.toLowerCase();
+      if (el("addr").value.trim().toLowerCase() !== me || !st.v2 || st.v2.user !== me) { el("addr").value = st.account; await check(); }
+    } catch (e) { status("st-v2", esc(/rejected|denied/i.test(e.message || "") ? "Cancelled in the wallet." : e.message), true); }
+    finally { st.goBusy = false; }
+    const h = el("protect-title");
+    h.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
+    h.focus({ preventScroll: true });
   };
   el("heroGo").addEventListener("click", goProtect);
   el("protectGo").addEventListener("click", goProtect);
@@ -226,7 +236,7 @@ details > :not(summary) { margin: .75rem .85rem; }
         <div><b id="hfBase">–</b><span>Stress: lower of the Aave price and the 30-min Base pool price</span></div>
         <div><b id="debt">–</b><span>USDC debt</span></div>
       </div>
-      <div class="tbl">
+      <div class="tbl" tabindex="0" role="region" aria-label="Collateral">
         <table>
           <thead><tr><th>Collateral</th><th>Amount</th><th>Aave price</th><th>Aave price age</th><th>Base pool (30 min)</th><th>Gap</th><th>Alone may fall</th></tr></thead>
           <tbody id="rows"></tbody>
@@ -256,7 +266,7 @@ details > :not(summary) { margin: .75rem .85rem; }
   </section>
 
   <section id="protect" aria-labelledby="protect-title">
-    <h2 id="protect-title">My protection</h2>
+    <h2 id="protect-title" tabindex="-1">My protection</h2>
     <div class="card panel" id="protectHint">
       <p class="dim">Connect your wallet: Shield reads your loan and shows how to switch protection on.</p>
       <div class="row" style="margin-top:.75rem"><button id="protectGo" type="button">Connect wallet</button></div>
@@ -294,5 +304,12 @@ notes = between(src, '    <ul class="notes">', '  </section>\n  <p class="small 
 notes = notes.replace('<ul class="notes">', '<ul class="notes small dim">')
 
 out = page.replace("@@V2@@", v2).replace("@@AUTO@@", auto).replace("@@NOTES@@", notes).replace("@@JS@@", js)
+# every element the code asks for exists exactly once
+body = out[:out.index("<script>@@") if "<script>@@" in out else out.rindex("<script>")]
+ids = re.findall(r'id="([^"]+)"', body)
+dups = sorted({i for i in ids if ids.count(i) > 1})
+used = set(re.findall(r'el\("([A-Za-z0-9-]+)"\)', js)) | {"vb%d" % n for n in range(1, 10)} | {"b%d" % n for n in range(1, 5)}
+missing = sorted(i for i in used if i not in ids)
+assert not dups and not missing, ("duplicate ids", dups, "missing ids", missing)
 pathlib.Path(sys.argv[1]).write_text(out, encoding="utf-8")
 print("written", sys.argv[1], len(out))
