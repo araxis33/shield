@@ -56,6 +56,9 @@ REACT_MAX_PRICE=300gwei; REACT_MAX_FEE=1ether;    REACT_MAX_TOTAL=1ether
 # any other endpoint (a fork) needs REHEARSE=1 and a *rehearse* state file. Forks quote ~1 gwei on Base.
 if [ "${REHEARSE:-}" = 1 ]; then
   case "$STATE" in *rehearse*) ;; *) echo "REHEARSE=1 needs a state file named *rehearse*"; exit 1 ;; esac
+  # a rehearsal never signs with the live key: its signed bytes would be valid on mainnet (same chain ids)
+  case "$ENV_FILE" in *env.live*) echo "REHEARSE=1 with the live key file: use a throwaway key (ENV_FILE=<test env>)"; exit 1 ;; esac
+  [ "$(echo "$LIVE_ADDRESS" | tr 'A-F' 'a-f')" != 0x85d9062458e97ebc11b3d66930cf0c6522121cd5 ] || { echo "REHEARSE=1 with the live deploy wallet: refusing"; exit 1; }
   for u in "$BASE_RPC" "$REACT_RPC"; do
     [[ "$u" =~ ^http://(127\.0\.0\.1|localhost):[0-9]+/?$ ]] || { echo "REHEARSE=1 with a non-local RPC ($u): refusing"; exit 1; }
     cast rpc anvil_nodeInfo --rpc-url "$u" >/dev/null 2>&1 || { echo "REHEARSE=1: $u is not an anvil fork: refusing"; exit 1; }
