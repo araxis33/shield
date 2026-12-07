@@ -23,6 +23,10 @@ contract ShieldTimer is AbstractReactive {
     uint256 public constant LAST_BILL = 0.1 ether;
     uint256 public constant RETURN_GAS = 400_000;
     uint256 private constant SUB_GAS = 100_000;
+    /// @dev Gas kept for the caller to finish after each bounded external step.
+    uint256 private constant FINISH_GAS = 30_000;
+    /// @dev Cron ticks a retired timer may spend retrying a refused or underfunded return home.
+    uint8 public constant MAX_RETRIES = 12;
 
     uint8 private constant STOPPED_SUB = 1;
     uint8 private constant ACTIVATED_SUB = 2;
@@ -50,6 +54,7 @@ contract ShieldTimer is AbstractReactive {
     uint256 public lastWithdrawerLogIndex;
     uint256 public sent;
     bool private returningFunds;
+    uint8 public retries;
 
     event Started();
     event CheckRequested(uint64 time);
@@ -191,14 +196,15 @@ contract ShieldTimer is AbstractReactive {
 
     function _retireStep(uint256 keep) internal {
         // Send REACT home first (with its own gas) before unsubscribing, matching GuardTimer Codex r6.
-        if (_canReturn(keep) && gasleft() > RETURN_GAS + 20_000) {
+        if (_canReturn(keep) && gasleft() > RETURN_GAS + FINISH_GAS) {
             try this.returnFunds{gas: RETURN_GAS}(keep) {} catch {}
         }
         _cleanup(keep);
     }
 
     function _cleanup(uint256 keep) internal {
-        _trySubscription(CRON_SUB, false);
+        // While REACT above `keep` is still here, Cron keeps retrying the return (at most MAX_RETRIES ticks).
+        _trySubscription(CRON_SUB, address(this).balance > keep && retries < MAX_RETRIES);
         _trySubscription(STOPPED_SUB, false);
         _trySubscription(ACTIVATED_SUB, false);
         // Keep Retired & WithdrawerSet subscribed while recoverable funds (> keep) remain here,
@@ -229,16 +235,12 @@ contract ShieldTimer is AbstractReactive {
         _trySubscription(ACTIVATED_SUB, true);
         _trySubscription(RETIRED_SUB, true);
         _trySubscription(WITHDRAWER_SUB, true);
-        if (!_settleDebt() || state != 1 || running() || subscriptions != LIFECYCLE_SUBS) return;
+        if (!_settleDebt()) return;
+        // The hub paid for this clone: it is repaid as soon as REACT is here, paused or not.
+        _payFeeFrom(address(this).balance);
+        if (state != 1 || running() || subscriptions != LIFECYCLE_SUBS || !feePaid()) return;
+        if (address(this).balance < minStart || gasleft() < SUB_GAS + FINISH_GAS) return;
 
-        uint256 due = regFee > feePaidAmount ? regFee - feePaidAmount : 0;
-        uint256 balance = address(this).balance;
-        if (balance < due || balance - due < minStart) return;
-
-        if (due != 0) {
-            feePaidAmount += due;
-            _pay(payable(hub), due);
-        }
         _setSubscription(CRON_SUB, true);
         emit Started();
     }
@@ -252,7 +254,7 @@ contract ShieldTimer is AbstractReactive {
     }
 
     function _trySubscription(uint8 flag, bool add) internal {
-        if (((subscriptions & flag) != 0) == add) return;
+        if (((subscriptions & flag) != 0) == add || gasleft() < SUB_GAS + FINISH_GAS) return;
         try this.setSubscription{gas: SUB_GAS}(flag, add) {} catch {}
     }
 
@@ -310,6 +312,7 @@ contract ShieldTimer is AbstractReactive {
 
         if (log_.chainId != block.chainid || log_.contractAddress != CRON || log_.topic0 != CRON_TOPIC) return;
         if (state == 2) {
+            if (retries < MAX_RETRIES) ++retries;
             if (_canReturn(LAST_BILL) || subscriptions != 0) _retireStep(LAST_BILL);
             return;
         }

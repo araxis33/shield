@@ -12,16 +12,19 @@ contract MockShieldTimerSystem {
     mapping(address subscriber => mapping(uint256 topic => bool)) public subscribed;
     mapping(address payer => uint256) public debt;
     bool public refuseUnsubscribe;
+    uint256 public burnGas;
     ISystemContract.CallbackConfiguration_V_1_0[] private requests;
     address public requester;
 
     function subscribe(uint256, address, uint256 topic, uint256, uint256, uint256) external {
         require(!subscribed[msg.sender][topic]);
+        _burn(burnGas);
         subscribed[msg.sender][topic] = true;
     }
 
     function unsubscribe(uint256, address, uint256 topic, uint256, uint256, uint256) external {
         require(!refuseUnsubscribe && subscribed[msg.sender][topic]);
+        _burn(burnGas);
         subscribed[msg.sender][topic] = false;
     }
 
@@ -46,6 +49,15 @@ contract MockShieldTimerSystem {
         refuseUnsubscribe = refuse;
     }
 
+    function setBurnGas(uint256 gas_) external {
+        burnGas = gas_;
+    }
+
+    function _burn(uint256 amount) private view {
+        uint256 start = gasleft();
+        while (start - gasleft() < amount) {}
+    }
+
     receive() external payable {
         debt[msg.sender] -= msg.value;
     }
@@ -57,13 +69,20 @@ contract MockShieldTimerBridge is IReactiveBridge {
     uint256 public calls;
     uint256 public lastId;
     bool public refuse;
+    uint256 public burnGas;
 
     function setRefuse(bool refuse_) external {
         refuse = refuse_;
     }
 
+    function setBurnGas(uint256 gas_) external {
+        burnGas = gas_;
+    }
+
     function bridge(uint256 uniqueish, address recipient_) external payable {
         require(!refuse);
+        uint256 start = gasleft();
+        while (start - gasleft() < burnGas) {}
         recipient = recipient_;
         total += msg.value;
         ++calls;
@@ -143,13 +162,15 @@ contract ShieldTimerTest is Test {
     function test_startsOnlyWhenFundedAndRepaysRegistrationOnce() public {
         uint256 hubBalance = address(hub).balance;
         ShieldTimer timer = _create(1, MIN_START + FEE - 1);
+        // the hub is repaid as soon as REACT is here; the start waits for MIN_START after the fee
         assertFalse(timer.running());
-        assertFalse(timer.feePaid());
+        assertTrue(timer.feePaid());
+        assertEq(address(hub).balance, hubBalance + FEE);
+        assertEq(address(timer).balance, MIN_START - 1);
         _tick(timer);
         assertEq(system.requestCount(), 0);
-        assertEq(address(hub).balance, hubBalance);
 
-        vm.deal(address(timer), MIN_START + FEE);
+        vm.deal(address(timer), MIN_START);
         vm.prank(makeAddr("anyone"));
         timer.poke();
         assertTrue(timer.running());
@@ -382,8 +403,8 @@ contract ShieldTimerTest is Test {
         _lifecycle(timer, timer.RETIRED_TOPIC(), 11, 0);
         assertEq(bridge.calls(), 0);
         assertEq(address(timer).balance, MIN_START);
-        // Cron/Stopped/Activated are dropped, while Retired & WithdrawerSet remain subscribed until funds leave
-        assertFalse(system.subscribed(address(timer), CRON_TOPIC));
+        // Stopped/Activated are dropped; Cron (bounded retries), Retired & WithdrawerSet stay until funds leave
+        assertTrue(system.subscribed(address(timer), CRON_TOPIC));
         assertFalse(system.subscribed(address(timer), timer.STOPPED_TOPIC()));
         assertFalse(system.subscribed(address(timer), timer.ACTIVATED_TOPIC()));
         assertTrue(system.subscribed(address(timer), timer.RETIRED_TOPIC()));
@@ -496,7 +517,7 @@ contract ShieldTimerTest is Test {
         ShieldTimer timer = _create(1, 1.5 ether);
         uint256 keep = timer.LAST_BILL();
         assertFalse(timer.running());
-        assertFalse(timer.feePaid());
+        assertTrue(timer.feePaid()); // repaid on arrival, before any start or exit
 
         _lifecycle(timer, timer.RETIRED_TOPIC(), 11, 0);
         assertTrue(timer.feePaid());
@@ -511,14 +532,14 @@ contract ShieldTimerTest is Test {
         assertEq(bridge.total(), 1.5 ether - FEE);
         assertEq(address(timer).balance, 0);
 
-        // 2) Small balance (0.3 ether): react pays partial regFee (0.2), poke finishes remaining 0.05 and bridges 0.05
+        // 2) Small balance (0.3 ether): the fee is repaid on arrival, the 0.05 left stays under LAST_BILL until poke
         address v2 = makeAddr("v2");
         ShieldTimer t2 = _createFor(v2, borrower, 1, 0.3 ether);
+        assertEq(t2.feePaidAmount(), FEE);
         _lifecycleOn(t2, v2, t2.RETIRED_TOPIC(), 11, 0);
-        assertEq(t2.feePaidAmount(), 0.2 ether);
-        assertEq(address(hub).balance, hubBalance + FEE + 0.2 ether);
+        assertEq(address(hub).balance, hubBalance + 2 * FEE);
         assertEq(bridge.calls(), 2);
-        assertEq(address(t2).balance, keep);
+        assertEq(address(t2).balance, 0.05 ether);
 
         t2.poke();
         assertEq(t2.feePaidAmount(), FEE);
@@ -531,9 +552,9 @@ contract ShieldTimerTest is Test {
         // 3) borrowerWithdraw pays regFee under the exact same waterfall even on tiny balance (0.18 < 0.25)
         address v3 = makeAddr("v3");
         ShieldTimer t3 = _createFor(v3, borrower, 1, 0.18 ether);
+        assertEq(t3.feePaidAmount(), 0.18 ether); // partial fee, same waterfall
         bridge.setRefuse(true);
         _lifecycleOn(t3, v3, t3.RETIRED_TOPIC(), 11, 0);
-        assertEq(t3.feePaidAmount(), 0.08 ether); // 0.18 - 0.10 LAST_BILL
         address payable to = payable(makeAddr("to3"));
         vm.prank(borrower);
         t3.borrowerWithdraw(to);
@@ -575,6 +596,113 @@ contract ShieldTimerTest is Test {
         assertEq(out.balance, MIN_START);
         assertEq(address(timer).balance, 0);
         assertEq(timer.subscriptions(), 0);
+    }
+
+    function test_pausedVaultRepaysHubWhenReactArrives() public {
+        uint256 hubBalance = address(hub).balance;
+        ShieldTimer timer = _create(0, 0);
+        assertEq(address(hub).balance, hubBalance);
+        assertFalse(timer.feePaid());
+
+        (bool ok,) = address(timer).call{value: 5 ether}("");
+        assertTrue(ok);
+        assertEq(timer.state(), 0);
+        assertFalse(timer.running());
+        assertTrue(timer.feePaid());
+        assertEq(address(hub).balance, hubBalance + FEE);
+        assertEq(address(timer).balance, 5 ether - FEE);
+
+        // more REACT later never charges the fee twice
+        (ok,) = address(timer).call{value: 1 ether}("");
+        assertTrue(ok);
+        assertEq(address(hub).balance, hubBalance + FEE);
+    }
+
+    function test_cronRetriesRefusedReturnThenStopsAfterMaxRetries() public {
+        ShieldTimer timer = _create(1, MIN_START + FEE);
+        uint256 keep = timer.LAST_BILL();
+        bridge.setRefuse(true);
+        _lifecycle(timer, timer.RETIRED_TOPIC(), 11, 0);
+        assertEq(bridge.calls(), 0);
+        assertTrue(system.subscribed(address(timer), CRON_TOPIC));
+
+        _tick(timer);
+        assertEq(timer.retries(), 1);
+        assertEq(bridge.calls(), 0);
+
+        // the bridge works again: the next Cron tick takes the REACT home and drops every subscription
+        bridge.setRefuse(false);
+        _tick(timer);
+        assertEq(bridge.calls(), 1);
+        assertEq(bridge.total(), MIN_START - keep);
+        assertEq(timer.subscriptions(), 0);
+
+        // bounded: a bridge that never recovers stops costing Cron ticks after MAX_RETRIES
+        address v2 = makeAddr("v2");
+        ShieldTimer t2 = _createFor(v2, borrower, 1, MIN_START + FEE);
+        bridge.setRefuse(true);
+        _lifecycleOn(t2, v2, t2.RETIRED_TOPIC(), 11, 0);
+        for (uint256 i; i < t2.MAX_RETRIES(); ++i) {
+            _tick(t2);
+        }
+        assertEq(t2.retries(), t2.MAX_RETRIES());
+        assertFalse(system.subscribed(address(t2), CRON_TOPIC));
+        assertTrue(system.subscribed(address(t2), t2.RETIRED_TOPIC()));
+        assertTrue(system.subscribed(address(t2), t2.WITHDRAWER_TOPIC()));
+        // manual recovery still works
+        bridge.setRefuse(false);
+        t2.poke();
+        assertEq(address(t2).balance, 0);
+        assertEq(t2.subscriptions(), 0);
+    }
+
+    function test_worstCaseGasFitsReactiveCapAndResumes() public {
+        // every subscribe/unsubscribe and the bridge use nearly their whole gas allowance (100k / 400k)
+        system.setBurnGas(40000);
+        bridge.setBurnGas(200_000);
+
+        // start: four lifecycle subscriptions fill the maintain budget, Cron is added by the next poke
+        address predicted = hub.timerAddress(vault);
+        vm.deal(predicted, MIN_START + FEE);
+        IReactive.LogRecord memory created;
+        created.chainId = BASE;
+        created.contractAddress = factory;
+        created.topic0 = hub.VAULT_CREATED();
+        created.topic1 = uint160(borrower);
+        created.topic2 = uint160(vault);
+        created.topic3 = uint160(predicted);
+        created.data = abi.encode(uint256(1), borrower);
+        created.blockNumber = 10;
+        created.logIndex = 3;
+        vm.prank(SYSTEM);
+        (bool ok,) = address(hub).call{gas: 900_000}(abi.encodeCall(hub.react, (created)));
+        assertTrue(ok, "deploy reaction fits 900k");
+        ShieldTimer timer = ShieldTimer(payable(predicted));
+        assertEq(timer.vault(), vault);
+        for (uint256 i; i < 3 && !timer.running(); ++i) {
+            timer.poke{gas: 900_000}();
+        }
+        assertTrue(timer.running());
+
+        // exit: the return goes first, cleanup takes what fits, the rest is finished later
+        IReactive.LogRecord memory retired;
+        retired.chainId = BASE;
+        retired.contractAddress = vault;
+        retired.topic0 = timer.RETIRED_TOPIC();
+        retired.blockNumber = 11;
+        vm.prank(SYSTEM);
+        (ok,) = address(timer).call{gas: 900_000}(abi.encodeCall(timer.react, (retired)));
+        assertTrue(ok, "retire reaction fits 900k");
+        assertEq(timer.state(), 2);
+        assertEq(bridge.calls(), 1);
+        assertEq(address(timer).balance, timer.LAST_BILL());
+
+        // LAST_BILL stays for the system's charge of that reaction; a poke sweeps it and any unfinished cleanup
+        for (uint256 i; i < 3 && (timer.subscriptions() != 0 || address(timer).balance != 0); ++i) {
+            timer.poke{gas: 900_000}();
+        }
+        assertEq(timer.subscriptions(), 0);
+        assertEq(address(timer).balance, 0);
     }
 
     function _create(uint8 state, uint256 funding) private returns (ShieldTimer timer) {

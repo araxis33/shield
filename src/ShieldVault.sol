@@ -376,7 +376,7 @@ contract ShieldVault is AbstractCallback {
     ///         Allows smart-wallet borrowers on Base to designate an EOA on Reactive Network without the bridge.
     function setWithdrawer(address withdrawer_) external onlyUser {
         if (withdrawer_ == address(0)) revert BadRule();
-        if (withdrawer_ == withdrawer) return;
+        // emitted even when unchanged, so the owner can resync a timer that missed the update
         withdrawer = withdrawer_;
         emit WithdrawerSet(withdrawer_);
     }
@@ -416,6 +416,8 @@ contract ShieldVault is AbstractCallback {
     }
 
     function stop() external onlyUser nonReentrant {
+        // already paused or retired: no new Stopped log, so no paid reaction on Reactive
+        if (!active || retired) return;
         _stop();
     }
 

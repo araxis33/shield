@@ -636,6 +636,32 @@ contract ShieldVaultTest is Test {
         new ShieldVault(SPOKE, GIVER, USDC, SUGAR, FACTORY, PROXY, rvm, user, coll, 0, reserves, pools);
     }
 
+    function test_repeatedStopEmitsNothing() public {
+        uint256 h = hf();
+        fund(1_000e6, true);
+        activate(h + 0.1e18, h + 0.2e18, 1_000e6, 0, 1_000e6);
+        vm.recordLogs();
+        vm.prank(user);
+        vault.stop();
+        assertEq(vm.getRecordedLogs().length, 1);
+        assertFalse(vault.active());
+
+        // already paused: no Stopped log, so no paid reaction on Reactive
+        vm.prank(user);
+        vault.stop();
+        assertEq(vm.getRecordedLogs().length, 0);
+
+        vm.prank(user);
+        vault.stopAndWithdraw();
+        assertTrue(vault.retired());
+        vm.getRecordedLogs();
+        vm.prank(user);
+        vault.stop();
+        vm.prank(user);
+        vault.stopAndWithdraw();
+        assertEq(vm.getRecordedLogs().length, 0);
+    }
+
     function test_callbackAfterStopAndTopUpDoesNothing() public {
         uint256 h = hf();
         fund(1_000e6, true);
@@ -769,11 +795,11 @@ contract ShieldVaultTest is Test {
         vault.setWithdrawer(delegate);
         assertEq(vault.withdrawer(), delegate);
 
-        // Same address emits nothing
+        // Same address emits again, so a timer that missed the update can be resynced
         vm.recordLogs();
         vm.prank(user);
         vault.setWithdrawer(delegate);
-        assertEq(vm.getRecordedLogs().length, 0);
+        assertEq(vm.getRecordedLogs().length, 1);
 
         // Still changeable after stopAndWithdraw so smart wallets can delegate later
         vm.prank(user);
