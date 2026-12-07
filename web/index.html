@@ -226,6 +226,8 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
       }
       catch (e) { r = null; }
       finally { clearTimeout(timer); }
+      // mainnet.base.org is several nodes: one may not have the block another just reported yet, so wait and ask again
+      if (j && j.error && t < 4 && /^eth_(call|getBalance|getCode|getLogs|blockNumber|getTransactionCount|getTransactionReceipt|getStorageAt)$/.test(method) && !/revert/i.test(j.error.message || "") && /block not found|header not found|unknown block|missing trie node/i.test(j.error.message || "")) { await new Promise((res) => setTimeout(res, 1000 * (t + 1))); continue; }
       if (j) { r = j; break; }
       if (t < 2 && (!r || r.status === 429 || r.status >= 500)) { await new Promise((res) => setTimeout(res, 1500 * (t + 1))); continue; }
       if (!r) throw new RpcError("The Base node did not answer.");
