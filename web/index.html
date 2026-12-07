@@ -96,7 +96,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
     <div id="v2new" hidden>
       <ol class="notes">
         <li><span id="n1">–</span> <button id="nb1" class="ghost" disabled>Allow</button><br><span class="small dim">Lets Aave's own Giver contract repay your debt with USDC your vault pays. It can only add to your position, never take from it.</span></li>
-        <li><span class="row" style="display:inline-flex">Reserve <input id="namt" value="2" size="6" inputmode="decimal"> USDC <button id="nb2" class="ghost" disabled>Allow USDC</button></span><br><span class="small dim" id="n2">Allows the Shield factory to move exactly this amount from your wallet into your new vault.</span></li>
+        <li><span class="row" style="display:inline-flex">Reserve <input id="namt" value="2" size="6" inputmode="decimal"> USDC <button id="nb2" disabled>Allow USDC</button></span><br><span class="small dim" id="n2">Allows the Shield factory to move exactly this amount from your wallet into your new vault.</span></li>
         <li><button id="nb3" disabled>Protect my loan</button><br><span class="small dim" id="ncost"></span></li>
       </ol>
       <p class="small" id="nrule"></p>
@@ -152,7 +152,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
       <li>Aave's stock prices did not update over the weekends we checked (Friday close to Sunday 20:00 New York) and then moved in steps. The Base pools keep trading. The stress line uses whichever price is lower for each stock, with the pool price in USDC turned into dollars at Aave's USDC price. It is a scenario, not a forecast.</li>
       <li>Repay before the price moves: once a new price is printed, a liquidator can act in the same block.</li>
       <li>Not financial advice. This page never holds your funds.</li>
-      <li>Shield never trades: no buying, selling or swapping of stocks or any token. It only repays a borrower's own USDC debt on Aave from that borrower's own wallet or reserve.</li>
+      <li>Shield never trades your stocks or USDC: it only repays a borrower's own USDC debt on Aave from that borrower's own wallet or reserve. Its one swap is the small ETH → REACT purchase, set when you create or top up your vault, that pays your timer's checks on Reactive Network.</li>
       <li>An independent project, not affiliated with or endorsed by Base, Coinbase, Aave, Aero, Reactive Network or any stock issuer. You are responsible for using it within the laws that apply to you. The contracts are unaudited; use small amounts.</li>
     </ul>
   </section>
