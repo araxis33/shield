@@ -119,7 +119,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
       </div>
       <div class="row" style="margin-top:8px">
         <button id="vb4" class="ghost" disabled>Pause</button>
-        <button id="vb8" class="ghost" disabled>Let it spend the whole reserve</button>
+        <button id="vb8" class="ghost" disabled>Keep protection on with the whole reserve</button>
         <button id="vb5" class="ghost" disabled>Stop and take everything back</button>
       </div>
       <details class="small" style="margin-top:8px" id="v2more"><summary>More</summary>
@@ -127,7 +127,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
           <button id="vb6" class="ghost" disabled>Take the ETH for checks back</button>
           <button id="vb7" class="ghost" disabled>Take REACT left on the vault</button>
         </div>
-        <p class="dim">Stop and take everything back ends this vault for good: the USDC reserve and the ETH come back to your wallet at once, and your timer sends its REACT home to you on Base within minutes (if a bridge delivery fails, the REACT lands on the vault and Take REACT gets it). If the ETH cannot come back at once, it waits on the vault for Take the ETH back. To protect the loan again later, create a new vault here once the old one is empty.</p>
+        <p class="dim">Stop and take everything back ends this vault for good: the USDC reserve and the ETH come back to your wallet at once, and your timer sends what is left of its REACT home to your wallet on Base by bridge. Take REACT collects any REACT sitting on the vault itself, such as a top-up the bridge could not deliver. If the ETH cannot come back at once, it waits on the vault for Take the ETH back. To protect the loan again later, create a new vault here once the old one is empty.</p>
       </details>
     </div>
     <div id="st-v2" class="status"></div>
@@ -858,7 +858,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
       el("v2info").innerHTML = esc("Rule: repay when the health factor under stress is below " + hfText(a.rule.trigger) + ", bringing it back to " + hfText(a.rule.target) + "; at most " + usdc6(a.rule.maxRepay) + " USDC a repay, " + usdc6(a.budget) + " USDC left to spend before you confirm again." + last + " " + timer) +
         (a.reserve < MIN_REPAY ? ' <span class="warn">' + esc("The reserve is under the 1.00 USDC smallest repay: add USDC.") + "</span>" : "") +
         (!left && a.eth < 100000000000000n ? ' <span class="warn">' + esc("Little ETH left for checks: top it up.") + "</span>" : "") +
-        (!left && a.active && a.budget < MIN_REPAY ? ' <span class="warn">' + esc("The budget is spent: no more repays until you press Let it spend the whole reserve.") + "</span>" : "") +
+        (!left && a.active && a.budget < MIN_REPAY ? ' <span class="warn">' + esc("The budget is spent: no more repays until you press Keep protection on with the whole reserve.") + "</span>" : "") +
         ' <a href="https://basescan.org/address/' + a.vault + '#events" target="_blank" rel="noopener">Every check and repay on Basescan</a>.';
       el("vb4").textContent = a.active ? "Pause" : "Resume";
       if (left) {
@@ -894,12 +894,14 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
     if (!seen || !st.account || st.account.toLowerCase() !== seen.user) throw new Error("Connect this borrower's own wallet.");
     // read again right before the signature: another tab or a repay may have changed the vault
     status("st-v2", "Reading your vault again…");
+    const epoch = st.epoch, account = st.account;
     const a = await readV2(seen.user);
+    if (epoch !== st.epoch || st.account !== account || el("addr").value.trim().toLowerCase() !== seen.user) throw new Error("The wallet, network or address changed. Nothing was sent; press Check again.");
     if (a.vault !== seen.vault || a.retired !== seen.retired || a.active !== seen.active) { st.v2 = a; renderV2(a); throw new Error("Your vault changed since this page read it. Look at it again, then press the button again."); }
     st.v2 = a;
-    const op = { from: a.user, user: a.user, epoch: st.epoch, hashes: [] };
+    const op = { from: a.user, user: a.user, epoch, hashes: [] };
     const ethBal = async () => BigInt(await rpc("eth_getBalance", [a.user, "latest"]));
-    const needEth = async (v) => { const b = await ethBal(); if (b < v + 50000000000000n) throw new Error("This wallet holds " + eth6(b) + " ETH on Base; this step needs " + eth6(v) + " ETH plus up to 0.00005 ETH of gas."); };
+    const needEth = async (v) => { const b = await ethBal(); if (b <= v) throw new Error("This wallet holds " + eth6(b) + " ETH on Base; this step needs " + eth6(v) + " ETH plus the gas."); };
     let done = "", note = "";
     if (which === "nb1") {
       status("st-v2", "Signature 1 of 1: allow Aave's Giver as your position manager.");
@@ -954,12 +956,12 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
       }
     } else if (which === "vb8") {
       const r = Object.assign({}, a.rule, { budget: a.reserve });
-      status("st-v2", "Signature 1 of 1: let your vault spend the whole reserve (" + usdc6(a.reserve, true) + " USDC) on repays under your rule.");
+      status("st-v2", "Signature 1 of 1: keep protection on and let your vault spend up to the whole reserve (" + usdc6(a.reserve, true) + " USDC) on repays under your rule. If it was paused meanwhile, this switches it back on.");
       done = (await sendTx(op, a.vault, VSEL.activate + ruleWords(r) + word(r.budget), "budget")).link;
     } else if (which === "vb5") {
       status("st-v2", "Signature 1 of 1: stop for good. The USDC reserve and the ETH come back to this wallet; your timer sends its REACT home.");
       done = (await sendTx(op, a.vault, VSEL.stopAndWithdraw, "stop and withdraw")).link;
-      note = " The REACT arrives from Reactive Network within minutes.";
+      note = " The REACT left on your timer comes home to this wallet by bridge from Reactive Network.";
     } else if (which === "vb6") {
       status("st-v2", "Signature 1 of 1: take the ETH for checks back to this wallet" + (a.active ? " (checks stop paying for themselves until you top up again)." : "."));
       done = (await sendTx(op, a.vault, V2SEL.withdrawReserve + word(MAX_UINT) + addr(a.user), "ETH withdrawal")).link;
