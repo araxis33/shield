@@ -29,9 +29,8 @@ contract ShieldFactory {
     mapping(address vault => uint256 time) public announcedAt;
     uint256 private vaultNonce = 1;
     uint256 private locked = 1;
-    uint256 private held;
 
-    event VaultCreated(address indexed user, address indexed vault, address indexed timer, uint8 state);
+    event VaultCreated(address indexed user, address indexed vault, address indexed timer, uint8 state, address withdrawer);
     event ChecksFunded(address indexed vault, address indexed payer, uint256 reactBridged);
 
     error HasVault();
@@ -54,8 +53,12 @@ contract ShieldFactory {
     }
 
     modifier refundsSurplus() {
-        held = address(this).balance - msg.value;
+        uint256 held = address(this).balance - msg.value;
         _;
+        _refundFrom(held);
+    }
+
+    function _refundFrom(uint256 held) private {
         uint256 left = address(this).balance - held;
         if (left != 0) {
             (bool ok,) = payable(msg.sender).call{value: left}("");
@@ -136,7 +139,7 @@ contract ShieldFactory {
         return address(uint160(uint256(hash)));
     }
 
-    /// @notice Creates the borrower's vault and optionally funds its personal timer.
+    /// @notice Creates the borrower's vault and funds its personal timer.
     function create(
         ShieldVault.Rule calldata rule,
         uint256 budget,
@@ -148,8 +151,7 @@ contract ShieldFactory {
     ) external payable nonReentrant refundsSurplus returns (address vault) {
         address current = vaultOf[msg.sender];
         if (current != address(0) && !ShieldVault(payable(current)).retired()) revert HasVault();
-        if (checkEth < MIN_CHECK_RESERVE || msg.value < checkEth + swapEth) revert TooLittleEth();
-        if (rule.triggerHF != 0 && swapEth == 0) revert TooLittleEth();
+        if (checkEth < MIN_CHECK_RESERVE || swapEth == 0 || msg.value < checkEth + swapEth) revert TooLittleEth();
 
         vault = _createVault(checkEth);
         uint256 credited;
@@ -162,9 +164,9 @@ contract ShieldFactory {
         ShieldVault position = ShieldVault(payable(vault));
         position.initByFactory(rule, budget, credited);
         address timer = timerAddress(vault);
-        emit VaultCreated(msg.sender, vault, timer, _state(position));
-        uint256 bridged = _buyAndBridge(vault, swapEth, msg.value - checkEth - swapEth, swapData, minReact);
-        if (bridged != 0) emit ChecksFunded(vault, msg.sender, bridged);
+        emit VaultCreated(msg.sender, vault, timer, _state(position), msg.sender);
+        uint256 bridged = _buyAndBridge(vault, false, swapEth, msg.value - checkEth - swapEth, swapData, minReact);
+        emit ChecksFunded(vault, msg.sender, bridged);
     }
 
     function _createVault(uint256 checkEth) internal returns (address vault) {
@@ -200,20 +202,29 @@ contract ShieldFactory {
         nonReentrant
         refundsSurplus
     {
-        if (!isVault[vault]) revert NotVault();
-        if (ShieldVault(payable(vault)).retired()) revert IsRetired();
-        if (swapEth == 0 || msg.value < swapEth) revert TooLittleEth();
-        uint256 bridged = _buyAndBridge(vault, swapEth, msg.value - swapEth, swapData, minReact);
+        if (_vault(vault).retired()) revert IsRetired();
+        uint256 bridged = _buyAndBridge(vault, false, swapEth, msg.value - swapEth, swapData, minReact);
         emit ChecksFunded(vault, msg.sender, bridged);
     }
 
-    function announce(address vault) external nonReentrant {
-        if (!isVault[vault]) revert NotVault();
-        ShieldVault position = ShieldVault(payable(vault));
+    /// @notice Re-emits VaultCreated for `vault` and funds the hub's reaction via `swapEth` -> REACT -> `HUB`.
+    function announce(address vault, uint256 swapEth, bytes calldata swapData, uint256 minReact)
+        external
+        payable
+        nonReentrant
+        refundsSurplus
+    {
+        ShieldVault position = _vault(vault);
         if (msg.sender != position.USER()) revert NotBorrower();
         if (block.timestamp < announcedAt[vault] + ANNOUNCE_GAP) revert TooSoon();
         announcedAt[vault] = block.timestamp;
-        emit VaultCreated(msg.sender, vault, timerAddress(vault), _state(position));
+        _buyAndBridge(vault, true, swapEth, msg.value - swapEth, swapData, minReact);
+        emit VaultCreated(msg.sender, vault, timerAddress(vault), _state(position), position.withdrawer());
+    }
+
+    function _vault(address v) private view returns (ShieldVault) {
+        if (!isVault[v]) revert NotVault();
+        return ShieldVault(payable(v));
     }
 
     function _state(ShieldVault vault) private view returns (uint8) {
@@ -221,18 +232,24 @@ contract ShieldFactory {
         return vault.active() ? 1 : 0;
     }
 
-    function _buyAndBridge(address vault, uint256 swapEth, uint256 feeEth, bytes calldata swapData, uint256 minReact)
-        internal
-        returns (uint256 got)
-    {
-        if (swapEth == 0) return 0;
+    function _buyAndBridge(
+        address vault,
+        bool toHub,
+        uint256 swapEth,
+        uint256 feeEth,
+        bytes calldata swapData,
+        uint256 minReact
+    ) internal returns (uint256 got) {
+        if (swapEth == 0 || msg.value < swapEth) revert TooLittleEth();
         uint256 before = REACT.balanceOf(address(this));
         (bool ok,) = ROUTER.call{value: swapEth}(swapData);
         if (!ok) revert SwapFailed();
         got = REACT.balanceOf(address(this)) - before;
         if (got < MIN_REACT || got < minReact) revert TooLittleReact(got);
         if (!REACT.transfer(vault, got)) revert TransferFailed();
-        ShieldVault(payable(vault)).sendToClock{value: feeEth}(got);
+        ShieldVault v = ShieldVault(payable(vault));
+        if (toHub) v.sendToHub{value: feeEth}(got);
+        else v.sendToClock{value: feeEth}(got);
     }
 
     receive() external payable {}

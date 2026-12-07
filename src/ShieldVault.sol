@@ -20,6 +20,7 @@ interface IReactBridge {
 interface IShieldFactory {
     function REACT() external view returns (IERC20);
     function BRIDGE() external view returns (IReactBridge);
+    function HUB() external view returns (address);
 }
 
 interface ISpoke {
@@ -183,6 +184,7 @@ contract ShieldVault is AbstractCallback {
     bool public initialized;
     bool public retired;
     uint256 private bridgeNonce;
+    address public withdrawer;
 
     event Deposited(uint256 amount);
     event Withdrawn(uint256 amount);
@@ -192,6 +194,7 @@ contract ShieldVault is AbstractCallback {
     event ReserveWithdrawn(uint256 amount, uint256 debtPaid);
     event FeeKept(uint256 amount);
     event ReactTaken(uint256 amount);
+    event WithdrawerSet(address indexed withdrawer);
     event Protected(address indexed user, uint256 spent, uint256 stressHFBefore, uint256 nativeHFAfter, bool aeroDriven);
     event Skipped(Status status);
 
@@ -240,6 +243,7 @@ contract ShieldVault is AbstractCallback {
         USDC = usdc_;
         SUGAR = sugar_;
         USER = user_;
+        withdrawer = user_;
         FEED_RESERVE = feedReserve_;
         MIN_POOL_LIQUIDITY = minPoolLiquidity_;
         FACTORY = msg.sender;
@@ -325,16 +329,30 @@ contract ShieldVault is AbstractCallback {
     function sendToClock(uint256 amount) external payable nonReentrant {
         if (msg.sender != FACTORY && msg.sender != USER) revert NotUser();
         if (retired) revert IsRetired();
-        IERC20 react = IShieldFactory(FACTORY).REACT();
+        _bridgeReact(_CALLBACK_SENDER, amount);
+    }
+
+    /// @notice Bridges `amount` of REACT held by this vault to `ShieldTimerHub` on Reactive Network to cover an announce.
+    function sendToHub(uint256 amount) external payable nonReentrant {
+        if (msg.sender != FACTORY) revert NotFactory();
+        _bridgeReact(IShieldFactory(FACTORY).HUB(), amount);
+    }
+
+    function _react() private view returns (IERC20 r) {
+        r = IShieldFactory(FACTORY).REACT();
+        if (address(r) == address(USDC)) revert BadPool(USDC_RESERVE);
+    }
+
+    function _bridgeReact(address recipient, uint256 amount) internal {
+        IERC20 react = _react();
         IReactBridge bridge = IShieldFactory(FACTORY).BRIDGE();
-        if (address(react) == address(USDC)) revert BadPool(USDC_RESERVE);
-        if (amount == 0 || _CALLBACK_SENDER == address(0) || react.balanceOf(address(this)) < amount) {
+        if (amount == 0 || recipient == address(0) || react.balanceOf(address(this)) < amount) {
             revert Insufficient();
         }
         uint256 ethBefore = address(this).balance - msg.value;
         if (!react.approve(address(bridge), amount)) revert TransferFailed();
         bridge.bridge{value: msg.value}(
-            uint256(keccak256(abi.encode(address(this), ++bridgeNonce))), _CALLBACK_SENDER, amount
+            uint256(keccak256(abi.encode(address(this), ++bridgeNonce))), recipient, amount
         );
         if (react.allowance(address(this), address(bridge)) != 0) revert TransferFailed();
         uint256 extra = address(this).balance - ethBefore;
@@ -346,13 +364,21 @@ contract ShieldVault is AbstractCallback {
 
     /// @notice Returns any REACT held by this vault (e.g. after a failed bridge delivery) to the borrower.
     function takeReact() external onlyUser nonReentrant returns (uint256 amount) {
-        IERC20 react = IShieldFactory(FACTORY).REACT();
-        if (address(react) == address(USDC)) revert BadPool(USDC_RESERVE);
+        IERC20 react = _react();
         amount = react.balanceOf(address(this));
         if (amount != 0) {
             if (!react.transfer(USER, amount)) revert TransferFailed();
             emit ReactTaken(amount);
         }
+    }
+
+    /// @notice Sets the address authorized to call emergency `borrowerWithdraw` on the Reactive personal timer.
+    ///         Allows smart-wallet borrowers on Base to designate an EOA on Reactive Network without the bridge.
+    function setWithdrawer(address withdrawer_) external onlyUser {
+        if (withdrawer_ == address(0)) revert BadRule();
+        if (withdrawer_ == withdrawer) return;
+        withdrawer = withdrawer_;
+        emit WithdrawerSet(withdrawer_);
     }
 
     // ------------------------------------------------------------------ borrower
@@ -395,6 +421,7 @@ contract ShieldVault is AbstractCallback {
 
     /// @notice Permanently stops the automaton and returns the whole USDC reserve and the free ETH check reserve.
     function stopAndWithdraw() external onlyUser nonReentrant {
+        if (retired) return;
         _stop();
         _withdraw(reserve);
         // the ETH reserve comes back too, best effort with its own gas: a debt, a failing proxy or a wallet that

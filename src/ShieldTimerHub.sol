@@ -7,7 +7,7 @@ import {IPayer} from "@reactive/src/interfaces/IPayer.sol";
 import {ShieldTimer, IReactiveBridge} from "./ShieldTimer.sol";
 
 contract ShieldTimerHub is AbstractReactive {
-    uint256 public constant VAULT_CREATED = uint256(keccak256("VaultCreated(address,address,address,uint8)"));
+    uint256 public constant VAULT_CREATED = uint256(keccak256("VaultCreated(address,address,address,uint8,address)"));
 
     uint256 public immutable originChainId;
     address public immutable factory;
@@ -57,14 +57,14 @@ contract ShieldTimerHub is AbstractReactive {
     function react(LogRecord calldata log_) external onlySystem {
         if (
             log_.chainId != originChainId || log_.contractAddress != factory || log_.topic0 != VAULT_CREATED
-                || log_.data.length != 32
+                || log_.data.length != 64
         ) return;
 
-        uint256 state = abi.decode(log_.data, (uint256));
+        (uint256 state, address withdrawer) = abi.decode(log_.data, (uint256, address));
         address borrower = address(uint160(log_.topic1));
         address vault = address(uint160(log_.topic2));
         address expected = address(uint160(log_.topic3));
-        if (state > 2 || borrower == address(0) || vault == address(0)) return;
+        if (state > 2 || borrower == address(0) || vault == address(0) || withdrawer == address(0)) return;
 
         address predicted = timerAddress(vault);
         if (predicted != expected) {
@@ -74,7 +74,8 @@ contract ShieldTimerHub is AbstractReactive {
 
         address timer = timerOf[vault];
         if (timer != address(0)) {
-            ShieldTimer(payable(timer)).reconcile(uint8(state), log_.blockNumber, log_.logIndex);
+            try ShieldTimer(payable(timer)).reconcile(uint8(state), withdrawer, log_.blockNumber, log_.logIndex) {}
+                catch {}
             return;
         }
 
@@ -87,7 +88,7 @@ contract ShieldTimerHub is AbstractReactive {
 
         timerOf[vault] = timer;
         ++timerCount;
-        ShieldTimer(payable(timer)).initialize(vault, borrower, uint8(state), log_.blockNumber, log_.logIndex);
+        ShieldTimer(payable(timer)).initialize(vault, borrower, uint8(state), withdrawer, log_.blockNumber, log_.logIndex);
         emit TimerDeployed(vault, timer, borrower);
     }
 

@@ -63,6 +63,7 @@ contract MockVaultBridge is IReactBridge {
 contract MockVaultFactory is IShieldFactory {
     IERC20 public immutable REACT;
     IReactBridge public immutable BRIDGE;
+    address public constant HUB = address(0x1111);
 
     constructor(IERC20 react_, IReactBridge bridge_) {
         REACT = react_;
@@ -88,6 +89,10 @@ contract MockVaultFactory is IShieldFactory {
 
     function forwardSendToClock(ShieldVault v, uint256 amount, uint256 ethValue) external {
         v.sendToClock{value: ethValue}(amount);
+    }
+
+    function forwardSendToHub(ShieldVault v, uint256 amount, uint256 ethValue) external {
+        v.sendToHub{value: ethValue}(amount);
     }
 
     receive() external payable {}
@@ -652,6 +657,12 @@ contract ShieldVaultTest is Test {
         vault.stopAndWithdraw();
         assertTrue(vault.retired());
 
+        // Second stopAndWithdraw is idempotent and emits no events
+        vm.recordLogs();
+        vm.prank(user);
+        vault.stopAndWithdraw();
+        assertEq(vm.getRecordedLogs().length, 0, "idempotent stopAndWithdraw emits nothing");
+
         vm.expectEmit(address(vault));
         emit ShieldVault.Retired();
         vm.prank(PROXY);
@@ -720,17 +731,56 @@ contract ShieldVaultTest is Test {
         assertEq(userBefore - user.balance, fee);
         assertEq(react.balanceOf(address(v)), 2 ether);
 
-        // after retirement, sendToClock reverts IsRetired, while takeReact recovers stuck REACT (e.g. DeliveryRejection)
+        // after retirement, sendToClock reverts IsRetired, while sendToHub & takeReact keep working
         vm.prank(user);
         v.stopAndWithdraw();
         vm.prank(user);
         vm.expectRevert(ShieldVault.IsRetired.selector);
         v.sendToClock{value: 0.001 ether}(1 ether);
 
+        vm.prank(stranger);
+        vm.expectRevert(ShieldVault.NotFactory.selector);
+        v.sendToHub{value: 0.001 ether}(1 ether);
+
+        mf.forwardSendToHub(v, 0.5 ether, 0.001 ether);
+        assertEq(br.lastSender(), address(v));
+        assertEq(br.lastRecipient(), mf.HUB());
+        assertEq(br.lastAmount(), 0.5 ether);
+
         vm.prank(user);
         uint256 taken = v.takeReact();
-        assertEq(taken, 2 ether);
-        assertEq(react.balanceOf(user), 2 ether);
+        assertEq(taken, 1.5 ether);
+        assertEq(react.balanceOf(user), 1.5 ether);
         assertEq(react.balanceOf(address(v)), 0);
+    }
+
+    function test_setWithdrawerAccessAndIdempotency() public {
+        assertEq(vault.withdrawer(), user);
+        address delegate = makeAddr("delegate");
+        vm.prank(makeAddr("stranger"));
+        vm.expectRevert(ShieldVault.NotUser.selector);
+        vault.setWithdrawer(delegate);
+
+        vm.prank(user);
+        vm.expectRevert(ShieldVault.BadRule.selector);
+        vault.setWithdrawer(address(0));
+
+        vm.prank(user);
+        vault.setWithdrawer(delegate);
+        assertEq(vault.withdrawer(), delegate);
+
+        // Same address emits nothing
+        vm.recordLogs();
+        vm.prank(user);
+        vault.setWithdrawer(delegate);
+        assertEq(vm.getRecordedLogs().length, 0);
+
+        // Still changeable after stopAndWithdraw so smart wallets can delegate later
+        vm.prank(user);
+        vault.stopAndWithdraw();
+        address delegate2 = makeAddr("delegate2");
+        vm.prank(user);
+        vault.setWithdrawer(delegate2);
+        assertEq(vault.withdrawer(), delegate2);
     }
 }

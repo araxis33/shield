@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.29;
 
-import {Test, Vm} from "forge-std/Test.sol";
+import {Test, Vm, stdStorage, StdStorage} from "forge-std/Test.sol";
 import {ShieldFactory} from "../src/ShieldFactory.sol";
 import {ShieldTimerHub} from "../src/ShieldTimerHub.sol";
 import {IReactiveBridge} from "../src/ShieldTimer.sol";
@@ -22,6 +22,7 @@ contract FactoryForkSystem {
 /// The live Base create flow with its Aave spoke, KyberSwap route, Reactive bridge and callback proxy.
 /// Run with SWAP_DATA and MIN_REACT set for the route to AT (see script/kyber.mjs).
 contract FactoryForkTest is Test {
+    using stdStorage for StdStorage;
     address constant SPOKE = 0x17905Db0e4A3514467539956c084180616AE7B8D;
     address constant GIVER = 0x9E81c2fDE4E34CAB3AB1667ca3c932dBAED95F08;
     address constant USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
@@ -37,7 +38,7 @@ contract FactoryForkTest is Test {
     address constant BORROWER = 0x2ab08a231389fD6c1cb368769aE5Ba3f999209e4;
     address constant SYSTEM = 0x8888888888888888888888888888888888888888;
 
-    bytes32 constant VAULT_CREATED = keccak256("VaultCreated(address,address,address,uint8)");
+    bytes32 constant VAULT_CREATED = keccak256("VaultCreated(address,address,address,uint8,address)");
     bytes32 constant CHECKS_FUNDED = keccak256("ChecksFunded(address,address,uint256)");
     bytes32 constant INITIAL_MESSAGE = keccak256("InitialMessage(uint256,uint256,uint256,address,address)");
 
@@ -128,7 +129,9 @@ contract FactoryForkTest is Test {
                 assertEq(entry.topics[1], bytes32(uint256(uint160(BORROWER))));
                 assertEq(entry.topics[2], bytes32(uint256(uint160(vault))));
                 assertEq(entry.topics[3], bytes32(uint256(uint160(timer))));
-                assertEq(uint256(abi.decode(entry.data, (uint8))), 1, "vault starts active");
+                (uint8 state, address w) = abi.decode(entry.data, (uint8, address));
+                assertEq(state, 1, "vault starts active");
+                assertEq(w, BORROWER, "default withdrawer is borrower");
                 sawCreated = true;
             } else if (entry.emitter == BRIDGE && topic == INITIAL_MESSAGE) {
                 assertFalse(sawBridge);
@@ -190,13 +193,13 @@ contract FactoryForkTest is Test {
         _create();
         vm.prank(BORROWER);
         vm.expectRevert(ShieldFactory.HasVault.selector);
-        f.create{value: 0.0005 ether}(_rule(), 0, 0, 0.0005 ether, 0, "", 0);
+        f.create{value: 0.0006 ether}(_rule(), 0, 0, 0.0005 ether, 0.0001 ether, "", 0);
     }
 
     function test_tooLittleCheckReserveRejected() public {
         vm.prank(BORROWER);
         vm.expectRevert(ShieldFactory.TooLittleEth.selector);
-        f.create{value: 0.0004 ether}(_rule(), 0, 0, 0.0004 ether, 0, "", 0);
+        f.create{value: 0.0005 ether}(_rule(), 0, 0, 0.0004 ether, 0.0001 ether, "", 0);
     }
 
     function test_borrowerTakesCheckReserveBack_debtFirst_strangerCannot() public {
@@ -358,6 +361,12 @@ contract FactoryForkTest is Test {
         vm.prank(BORROWER);
         vm.expectRevert(ShieldFactory.TooLittleEth.selector);
         f.create{value: 0.0005 ether}(_rule(), 2e6, 0, 0.0005 ether, 0, "", 0);
+
+        // Inactive (paused) create without REACT must also revert so the Reactive hub cannot be drained
+        ShieldVault.Rule memory paused;
+        vm.prank(BORROWER);
+        vm.expectRevert(ShieldFactory.TooLittleEth.selector);
+        f.create{value: 0.0005 ether}(paused, 0, 0, 0.0005 ether, 0, "", 0);
     }
 
     function test_minReactEnforcedInCreateAndFundChecks() public {
@@ -393,10 +402,13 @@ contract FactoryForkTest is Test {
 
         ShieldVault.Rule memory paused;
         vm.prank(BORROWER);
-        address pausedVault = strict.create{value: 0.0005 ether}(paused, 0, 0, 0.0005 ether, 0, "", 0);
-
         vm.expectPartialRevert(ShieldFactory.TooLittleReact.selector);
-        strict.fundChecks{value: 0.0002 ether}(pausedVault, 0.0001 ether, swapData, 0);
+        strict.create{value: 0.0007 ether}(paused, 0, 0, 0.0005 ether, 0.0001 ether, swapData, 0);
+
+        (ShieldVault v,) = _create();
+        stdstore.target(address(strict)).sig(strict.isVault.selector).with_key(address(v)).checked_write(true);
+        vm.expectPartialRevert(ShieldFactory.TooLittleReact.selector);
+        strict.fundChecks{value: 0.0002 ether}(address(v), 0.0001 ether, swapData, 0);
     }
 
     function test_fundChecksBridgesFromVaultAndTakeReactRecoversRejectedDelivery() public {
@@ -435,6 +447,60 @@ contract FactoryForkTest is Test {
         uint256 recovered = v.takeReact();
         assertEq(recovered, 3 ether);
         assertEq(IERC20(REACT).balanceOf(BORROWER) - borrowerReactBefore, 3 ether);
+        assertEq(IERC20(REACT).balanceOf(address(v)), 0);
+    }
+
+    function test_announcePaysHubAndSyncsWithdrawerAfterRetirement() public {
+        uint256 nowTs = vm.getBlockTimestamp();
+        vm.warp(nowTs - f.ANNOUNCE_GAP());
+        (ShieldVault v,) = _create();
+        address timer = hub.timerAddress(address(v));
+        address delegate = makeAddr("smartWalletDelegate");
+
+        vm.prank(BORROWER);
+        v.stopAndWithdraw();
+        vm.prank(BORROWER);
+        v.setWithdrawer(delegate);
+
+        // Too soon before ANNOUNCE_GAP
+        vm.prank(BORROWER);
+        vm.expectRevert(ShieldFactory.TooSoon.selector);
+        f.announce{value: 0.0002 ether}(address(v), 0.0001 ether, swapData, minReact);
+
+        vm.warp(nowTs);
+
+        // Free announce rejected
+        vm.prank(BORROWER);
+        vm.expectRevert(ShieldFactory.TooLittleEth.selector);
+        f.announce{value: 0.0001 ether}(address(v), 0, "", 0);
+
+        uint256 borrowerBefore = BORROWER.balance;
+        vm.recordLogs();
+        vm.prank(BORROWER);
+        f.announce{value: 0.0003 ether}(address(v), 0.0001 ether, swapData, minReact);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+
+        bool sawCreated;
+        bool sawBridge;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter == AT && logs[i].topics.length > 0 && logs[i].topics[0] == VAULT_CREATED) {
+                (uint8 state, address w) = abi.decode(logs[i].data, (uint8, address));
+                assertEq(state, 2);
+                assertEq(w, delegate);
+                assertEq(address(uint160(uint256(logs[i].topics[3]))), timer);
+                sawCreated = true;
+            } else if (logs[i].emitter == BRIDGE && logs[i].topics.length > 0 && logs[i].topics[0] == INITIAL_MESSAGE) {
+                (address sender, address recipient) = abi.decode(logs[i].data, (address, address));
+                assertEq(sender, address(v));
+                assertEq(recipient, address(hub));
+                assertGe(uint256(logs[i].topics[3]), f.MIN_REACT());
+                sawBridge = true;
+            }
+        }
+        assertTrue(sawCreated);
+        assertTrue(sawBridge);
+        assertLt(borrowerBefore - BORROWER.balance, 0.0003 ether);
+        assertEq(IERC20(REACT).balanceOf(AT), 0);
         assertEq(IERC20(REACT).balanceOf(address(v)), 0);
     }
 }

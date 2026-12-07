@@ -17,16 +17,19 @@ contract ShieldTimer is AbstractReactive {
     uint256 public constant ACTIVATED_TOPIC =
         uint256(keccak256("Activated((uint64,uint64,uint32,uint16,uint128,uint128),uint256)"));
     uint256 public constant RETIRED_TOPIC = uint256(keccak256("Retired()"));
+    uint256 public constant WITHDRAWER_TOPIC = uint256(keccak256("WithdrawerSet(address)"));
     uint64 public constant CHECK_GAS = 4_000_000;
     uint256 public constant POKE_GAS = 400_000;
     uint256 public constant LAST_BILL = 0.1 ether;
-    uint256 private constant RETURN_GAS = 200_000;
+    uint256 public constant RETURN_GAS = 400_000;
+    uint256 private constant SUB_GAS = 100_000;
 
     uint8 private constant STOPPED_SUB = 1;
     uint8 private constant ACTIVATED_SUB = 2;
     uint8 private constant RETIRED_SUB = 4;
     uint8 private constant CRON_SUB = 8;
-    uint8 private constant LIFECYCLE_SUBS = STOPPED_SUB | ACTIVATED_SUB | RETIRED_SUB;
+    uint8 private constant WITHDRAWER_SUB = 16;
+    uint8 private constant LIFECYCLE_SUBS = STOPPED_SUB | ACTIVATED_SUB | RETIRED_SUB | WITHDRAWER_SUB;
 
     uint256 public immutable originChainId;
     address public immutable hub;
@@ -36,12 +39,15 @@ contract ShieldTimer is AbstractReactive {
 
     address public vault;
     address public borrower;
+    address public withdrawer;
     uint8 public state;
-    bool public feePaid;
+    uint256 public feePaidAmount;
     uint8 public subscriptions;
     uint64 public lastCheck;
     uint256 public lastBaseBlock;
     uint256 public lastBaseLogIndex;
+    uint256 public lastWithdrawerBlock;
+    uint256 public lastWithdrawerLogIndex;
     uint256 public sent;
     bool private returningFunds;
 
@@ -67,23 +73,38 @@ contract ShieldTimer is AbstractReactive {
         state = 2;
     }
 
-    function initialize(address vault_, address borrower_, uint8 state_, uint256 baseBlock, uint256 baseLogIndex)
-        external
-    {
+    function feePaid() public view returns (bool) {
+        return feePaidAmount >= regFee;
+    }
+
+    function initialize(
+        address vault_,
+        address borrower_,
+        uint8 state_,
+        address withdrawer_,
+        uint256 baseBlock,
+        uint256 baseLogIndex
+    ) external {
         if (msg.sender != hub) revert NotHub();
         if (vault != address(0)) revert AlreadyInitialized();
         vault = vault_;
         borrower = borrower_;
+        withdrawer = withdrawer_;
         lastBaseBlock = baseBlock;
         lastBaseLogIndex = baseLogIndex;
+        lastWithdrawerBlock = baseBlock;
+        lastWithdrawerLogIndex = baseLogIndex;
         _setState(state_);
-        _tryMaintainAndReturn(0);
+        if (state_ == 2) _retireStep(0);
+        else _tryMaintain();
     }
 
-    function reconcile(uint8 state_, uint256 baseBlock, uint256 baseLogIndex) external {
+    function reconcile(uint8 state_, address withdrawer_, uint256 baseBlock, uint256 baseLogIndex) external {
         if (msg.sender != hub) revert NotHub();
-        _apply(state_, baseBlock, baseLogIndex);
-        _tryMaintainAndReturn(0);
+        _applyWithdrawer(withdrawer_, baseBlock, baseLogIndex);
+        _applyState(state_, baseBlock, baseLogIndex);
+        if (state == 2) _retireStep(0);
+        else _tryMaintain();
     }
 
     function running() public view returns (bool) {
@@ -92,16 +113,20 @@ contract ShieldTimer is AbstractReactive {
 
     receive() external payable override(AbstractPayer, IPayer) {
         if (borrower == address(0) || returningFunds) return;
-        uint256 gasNeeded = POKE_GAS + 20_000;
-        if (state == 2) gasNeeded += RETURN_GAS;
-        if (gasleft() > gasNeeded) _tryMaintainAndReturn(0);
+        if (gasleft() > POKE_GAS + 20_000) {
+            try this.poke{gas: POKE_GAS}() {} catch {}
+        }
     }
 
     /// @notice Settles debt, repairs subscriptions and sweeps retired timers.
     function poke() external {
         if (borrower == address(0) || returningFunds) return;
-        _maintain();
-        _returnFunds(0);
+        if (state == 2) {
+            _returnFunds(0);
+            _cleanup(0);
+        } else {
+            _maintain();
+        }
     }
 
     function returnFunds(uint256 keep) external {
@@ -109,39 +134,48 @@ contract ShieldTimer is AbstractReactive {
         _returnFunds(keep);
     }
 
-    /// @notice Escape hatch for the borrower (the same address on Reactive): once the vault retired, takes the
-    ///         REACT here straight to `to` on Reactive, after this timer's debt. Works even if an unsubscribe keeps
-    ///         failing or the bridge refuses (paused, below its minimum), so the REACT never waits on either.
+    /// @notice Escape hatch for the borrower (or a Base-designated `withdrawer` EOA, e.g. for smart wallets):
+    ///         once retired, takes the REACT here straight to `to` on Reactive under the same debt & regFee rule.
     function borrowerWithdraw(address payable to) external {
-        if (msg.sender != borrower || borrower == address(0)) revert NotBorrower();
+        if (
+            borrower == address(0) || to == address(0)
+                || (msg.sender != borrower && msg.sender != withdrawer)
+        ) revert NotBorrower();
         if (state != 2) revert NotRetired();
         if (!_settleDebt()) revert NotRetired();
-        if (!feePaid && address(this).balance >= regFee) {
-            feePaid = true;
-            if (regFee != 0) _pay(payable(hub), regFee);
+        uint256 available = _payFeeFrom(address(this).balance);
+        if (available != 0) _pay(to, available);
+        _cleanup(0);
+        emit Returned(available);
+    }
+
+    function _canReturn(uint256 keep) internal view returns (bool) {
+        if (state != 2 || returningFunds) return false;
+        uint256 bal = address(this).balance;
+        uint256 debt = _SERVICE_PROVIDER.debt(address(this));
+        if (debt != 0) return bal >= debt;
+        return bal > keep;
+    }
+
+    /// @dev Unified regFee waterfall across start, auto-return, poke and emergency withdraw:
+    ///      settles system debt first, keeps `keep`, pays any unpaid portion of `regFee` from `available`,
+    ///      and returns the remainder left for the borrower.
+    function _payFeeFrom(uint256 available) internal returns (uint256) {
+        uint256 due = regFee > feePaidAmount ? regFee - feePaidAmount : 0;
+        if (due != 0 && available != 0) {
+            uint256 feePay = available < due ? available : due;
+            feePaidAmount += feePay;
+            available -= feePay;
+            _pay(payable(hub), feePay);
         }
-        uint256 amount = address(this).balance;
-        if (amount != 0) _pay(to, amount);
-        emit Returned(amount);
+        return available;
     }
 
     function _returnFunds(uint256 keep) internal {
-        if (state != 2 || subscriptions != 0 || returningFunds) return;
+        if (state != 2 || returningFunds) return;
         returningFunds = true;
         if (_settleDebt() && address(this).balance > keep) {
-            uint256 available = address(this).balance - keep;
-            // the hub paid for this clone: it gets its fee back before anything goes home (once, if there is enough)
-            if (!feePaid) {
-                if (available < regFee) {
-                    returningFunds = false;
-                    return;
-                }
-                feePaid = true;
-                if (regFee != 0) {
-                    _pay(payable(hub), regFee);
-                    available -= regFee;
-                }
-            }
+            uint256 available = _payFeeFrom(address(this).balance - keep);
             if (available != 0) {
                 uint256 sequence = sent + 1;
                 try bridge.bridge{value: available}(
@@ -155,6 +189,26 @@ contract ShieldTimer is AbstractReactive {
         returningFunds = false;
     }
 
+    function _retireStep(uint256 keep) internal {
+        // Send REACT home first (with its own gas) before unsubscribing, matching GuardTimer Codex r6.
+        if (_canReturn(keep) && gasleft() > RETURN_GAS + 20_000) {
+            try this.returnFunds{gas: RETURN_GAS}(keep) {} catch {}
+        }
+        _cleanup(keep);
+    }
+
+    function _cleanup(uint256 keep) internal {
+        _trySubscription(CRON_SUB, false);
+        _trySubscription(STOPPED_SUB, false);
+        _trySubscription(ACTIVATED_SUB, false);
+        // Keep Retired & WithdrawerSet subscribed while recoverable funds (> keep) remain here,
+        // so late callbacks or Base-side withdrawer updates can still trigger/authorize recovery.
+        if (address(this).balance <= keep) {
+            _trySubscription(RETIRED_SUB, false);
+            _trySubscription(WITHDRAWER_SUB, false);
+        }
+    }
+
     function maintain() external {
         if (msg.sender != address(this)) revert NotSelf();
         _maintain();
@@ -164,33 +218,27 @@ contract ShieldTimer is AbstractReactive {
         try this.maintain{gas: POKE_GAS}() {} catch {}
     }
 
-    function _tryMaintainAndReturn(uint256 keep) internal {
-        _tryMaintain();
-        if (state == 2 && subscriptions == 0) {
-            try this.returnFunds{gas: RETURN_GAS}(keep) {} catch {}
-        }
-    }
-
     function _maintain() internal {
         if (state != 1) _trySubscription(CRON_SUB, false);
         if (state == 2) {
-            _trySubscription(STOPPED_SUB, false);
-            _trySubscription(ACTIVATED_SUB, false);
-            _trySubscription(RETIRED_SUB, false);
+            _cleanup(0);
             return;
         }
 
         _trySubscription(STOPPED_SUB, true);
         _trySubscription(ACTIVATED_SUB, true);
         _trySubscription(RETIRED_SUB, true);
+        _trySubscription(WITHDRAWER_SUB, true);
         if (!_settleDebt() || state != 1 || running() || subscriptions != LIFECYCLE_SUBS) return;
 
-        uint256 fee = feePaid ? 0 : regFee;
+        uint256 due = regFee > feePaidAmount ? regFee - feePaidAmount : 0;
         uint256 balance = address(this).balance;
-        if (balance < fee || balance - fee < minStart) return;
+        if (balance < due || balance - due < minStart) return;
 
-        if (fee != 0) _pay(payable(hub), fee);
-        feePaid = true;
+        if (due != 0) {
+            feePaidAmount += due;
+            _pay(payable(hub), due);
+        }
         _setSubscription(CRON_SUB, true);
         emit Started();
     }
@@ -205,7 +253,7 @@ contract ShieldTimer is AbstractReactive {
 
     function _trySubscription(uint8 flag, bool add) internal {
         if (((subscriptions & flag) != 0) == add) return;
-        try this.setSubscription{gas: 75_000}(flag, add) {} catch {}
+        try this.setSubscription{gas: SUB_GAS}(flag, add) {} catch {}
     }
 
     function setSubscription(uint8 flag, bool add) external {
@@ -225,6 +273,8 @@ contract ShieldTimer is AbstractReactive {
             topic = ACTIVATED_TOPIC;
         } else if (flag == RETIRED_SUB) {
             topic = RETIRED_TOPIC;
+        } else if (flag == WITHDRAWER_SUB) {
+            topic = WITHDRAWER_TOPIC;
         }
 
         if (add) {
@@ -239,30 +289,48 @@ contract ShieldTimer is AbstractReactive {
     function react(LogRecord calldata log_) external onlySystem {
         if (borrower == address(0)) return;
         if (log_.chainId == originChainId && log_.contractAddress == vault) {
+            if (log_.topic0 == WITHDRAWER_TOPIC) {
+                _applyWithdrawer(address(uint160(log_.topic1)), log_.blockNumber, log_.logIndex);
+                if (state == 2 && (_canReturn(LAST_BILL) || subscriptions != 0)) _retireStep(LAST_BILL);
+                return;
+            }
             uint8 nextState;
             if (log_.topic0 == ACTIVATED_TOPIC) nextState = 1;
             else if (log_.topic0 == RETIRED_TOPIC) nextState = 2;
             else if (log_.topic0 != STOPPED_TOPIC) return;
 
-            if (
-                _apply(nextState, log_.blockNumber, log_.logIndex)
-                    || (state == 2 && (subscriptions != 0 || address(this).balance > LAST_BILL))
-            ) {
-                // Leave LAST_BILL for the system's charge for this reaction; bridge the rest home.
-                _tryMaintainAndReturn(LAST_BILL);
+            bool changed = _applyState(nextState, log_.blockNumber, log_.logIndex);
+            if (state == 2) {
+                if (_canReturn(LAST_BILL) || subscriptions != 0) _retireStep(LAST_BILL);
+            } else if (changed) {
+                _tryMaintain();
             }
             return;
         }
 
         if (log_.chainId != block.chainid || log_.contractAddress != CRON || log_.topic0 != CRON_TOPIC) return;
+        if (state == 2) {
+            if (_canReturn(LAST_BILL) || subscriptions != 0) _retireStep(LAST_BILL);
+            return;
+        }
         if (running()) {
             _tick();
         } else if ((subscriptions & CRON_SUB) != 0) {
-            _tryMaintainAndReturn(LAST_BILL);
+            _tryMaintain();
         }
     }
 
-    function _apply(uint8 nextState, uint256 baseBlock, uint256 baseLogIndex) internal returns (bool) {
+    function _applyWithdrawer(address nextWithdrawer, uint256 baseBlock, uint256 baseLogIndex) internal {
+        if (nextWithdrawer == address(0)) return;
+        if (baseBlock > lastWithdrawerBlock || (baseBlock == lastWithdrawerBlock && baseLogIndex > lastWithdrawerLogIndex))
+        {
+            withdrawer = nextWithdrawer;
+            lastWithdrawerBlock = baseBlock;
+            lastWithdrawerLogIndex = baseLogIndex;
+        }
+    }
+
+    function _applyState(uint8 nextState, uint256 baseBlock, uint256 baseLogIndex) internal returns (bool) {
         if (state == 2) return false;
         bool newer = baseBlock > lastBaseBlock || (baseBlock == lastBaseBlock && baseLogIndex > lastBaseLogIndex);
         // A later Stopped can follow Retired on Base. Retirement still wins.
