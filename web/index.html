@@ -122,6 +122,10 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
         <button id="vb8" class="ghost" disabled>Keep protection on with the whole reserve</button>
         <button id="vb5" class="ghost" disabled>Stop and take everything back</button>
       </div>
+      <details class="small" style="margin-top:8px" id="v2rule"><summary>Change the rule</summary>
+        <div class="row" style="margin-top:8px">Repay when the health factor is under <input id="vtrig" size="5" inputmode="decimal"> and bring it back to <input id="vtarget" size="5" inputmode="decimal"> <button id="vb9" class="ghost" disabled>Change the rule</button></div>
+        <p class="dim">The trigger must be at least 1.00, the target above the trigger and at most 3.00. The reserve, the most a repay may spend and the budget stay as they are. A trigger above your health factor under stress means the next check repays.</p>
+      </details>
       <details class="small" style="margin-top:8px" id="v2more"><summary>More</summary>
         <div class="row" style="margin-top:8px">
           <button id="vb6" class="ghost" disabled>Take the ETH for checks back</button>
@@ -460,9 +464,9 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
 
   async function check() {
     const a = el("addr").value.trim();
+    if (!isAddr(a)) { st.epoch++; st.data = null; el("view").hidden = true; el("fix").hidden = true; el("auto").hidden = true; status("st-read", "Paste a full 0x address.", true); return; }
+    if (st.busy) return; // a read is running: it finishes for the address in the field (a second click must not make it stale)
     st.epoch++; // any operation started for an earlier snapshot is now stale
-    if (!isAddr(a)) { st.data = null; el("view").hidden = true; el("fix").hidden = true; el("auto").hidden = true; status("st-read", "Paste a full 0x address.", true); return; }
-    if (st.busy) return;
     st.busy = true; el("check").disabled = true;
     status("st-read", "Reading the position on Base…");
     try {
@@ -868,7 +872,9 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
           ' <a href="https://basescan.org/address/' + a.vault + '" target="_blank" rel="noopener">The vault on Basescan</a>.';
         el("v2more").open = true;
       }
-      [1, 2, 3, 4, 5, 8].forEach((n) => (el("vb" + n).disabled = !mine || busy || left));
+      [1, 2, 3, 4, 5, 8, 9].forEach((n) => (el("vb" + n).disabled = !mine || busy || left));
+      el("vb9").disabled = !mine || busy || left || !a.active;
+      if (!el("v2rule").open) { el("vtrig").value = hfText(a.rule.trigger); el("vtarget").value = hfText(a.rule.target); }
       el("vb4").disabled = !mine || busy || left || (!a.active && a.reserve < MIN_REPAY);
       el("vb8").disabled = !mine || busy || left || !a.active || a.reserve < MIN_REPAY || a.budget >= a.reserve;
       el("vb6").disabled = !mine || busy || a.eth === 0n;
@@ -881,12 +887,15 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
   async function refreshV2(userArg) {
     const user = (userArg || (st.data && st.data.user) || "").toLowerCase();
     st.v2 = null; el("v2").hidden = !user;
-    ["nb1", "nb2", "nb3", "vb1", "vb2", "vb3", "vb4", "vb5", "vb6", "vb7", "vb8"].forEach((id) => (el(id).disabled = true));
+    ["nb1", "nb2", "nb3", "vb1", "vb2", "vb3", "vb4", "vb5", "vb6", "vb7", "vb8", "vb9"].forEach((id) => (el(id).disabled = true));
     if (!user) return;
     const epoch = st.epoch;
+    el("v2new").hidden = true; el("v2have").hidden = true;
+    status("st-v2", "Reading your protection on Base and Reactive Network…");
     try {
       const a = await readV2(user);
       if (epoch !== st.epoch || el("addr").value.trim().toLowerCase() !== user) return;
+      if (/^Reading your protection/.test(el("st-v2").textContent)) status("st-v2", "");
       st.v2 = a; renderV2(a);
     } catch (e) { el("v2new").hidden = true; el("v2have").hidden = true; status("st-v2", "Could not read Shield on Base: " + esc(e.message), true); }
   }
@@ -956,6 +965,16 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
         status("st-v2", "Signature 1 of 1: switch protection back on with your rule, allowed to spend the reserve (" + usdc6(a.reserve, true) + " USDC).");
         done = (await sendTx(op, a.vault, VSEL.activate + ruleWords(r) + word(r.budget), "resume")).link;
       }
+    } else if (which === "vb9") {
+      const trigger = parseHF(el("vtrig").value), target = parseHF(el("vtarget").value);
+      if (trigger == null || target == null) throw new Error("Type the health factors as numbers like 1.70.");
+      if (trigger < WAD) throw new Error("The trigger must be at least 1.00.");
+      if (target <= trigger) throw new Error("The target must be above the trigger.");
+      if (target > 3n * WAD) throw new Error("The target can be at most 3.00.");
+      if (!a.active) throw new Error("Resume the protection first.");
+      const r = Object.assign({}, a.rule, { trigger, target, budget: a.budget });
+      status("st-v2", "Signature 1 of 1: change the rule to repay under " + hfText(trigger) + " and bring it back to " + hfText(target) + ". Reserve, the most a repay may spend (" + usdc6(a.rule.maxRepay) + " USDC) and the budget (" + usdc6(a.budget) + " USDC) stay as they are.");
+      done = (await sendTx(op, a.vault, VSEL.activate + ruleWords(r) + word(r.budget), "rule change")).link;
     } else if (which === "vb8") {
       const r = Object.assign({}, a.rule, { budget: a.reserve });
       status("st-v2", "Signature 1 of 1: keep protection on and let your vault spend up to the whole reserve (" + usdc6(a.reserve, true) + " USDC) on repays under your rule. If it was paused meanwhile, this switches it back on.");
@@ -975,7 +994,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
     await refreshV2(a.user);
     status("st-v2", "Done: " + done + "." + note, false, true);
   }
-  ["nb1", "nb2", "nb3", "vb1", "vb2", "vb3", "vb4", "vb5", "vb6", "vb7", "vb8"].forEach((id) => el(id).addEventListener("click", async () => {
+  ["nb1", "nb2", "nb3", "vb1", "vb2", "vb3", "vb4", "vb5", "vb6", "vb7", "vb8", "vb9"].forEach((id) => el(id).addEventListener("click", async () => {
     if (st.busy) return;
     st.busy = true; if (st.v2) renderV2(st.v2);
     try { await v2Step(id); }
@@ -1010,7 +1029,7 @@ ul.notes{margin:8px 0 0;padding-left:18px;font-size:13px;color:var(--dim)}
   const p = provider();
   if (p && p.on) {
     p.on("accountsChanged", (a) => { st.epoch++; st.account = a && a[0] ? a[0] : null; el("connect").textContent = st.account ? st.account.slice(0, 6) + "…" + st.account.slice(-4) : "Connect wallet"; renderRepayButton(); if (st.auto) renderAuto(st.auto); if (st.v2) renderV2(st.v2); });
-    p.on("chainChanged", () => { st.epoch++; st.auto = null; st.v2 = null; [1, 2, 3, 4].forEach((n) => (el("b" + n).disabled = true)); ["nb1", "nb2", "nb3", "vb1", "vb2", "vb3", "vb4", "vb5", "vb6", "vb7", "vb8"].forEach((id) => (el(id).disabled = true)); status("st-v2", "The wallet changed network. Press Check again."); status("st-repay", "The wallet changed network. Press Check before repaying."); status("st-auto", "The wallet changed network. Press Check again."); });
+    p.on("chainChanged", () => { st.epoch++; st.auto = null; st.v2 = null; [1, 2, 3, 4].forEach((n) => (el("b" + n).disabled = true)); ["nb1", "nb2", "nb3", "vb1", "vb2", "vb3", "vb4", "vb5", "vb6", "vb7", "vb8", "vb9"].forEach((id) => (el(id).disabled = true)); status("st-v2", "The wallet changed network. Press Check again."); status("st-repay", "The wallet changed network. Press Check before repaying."); status("st-auto", "The wallet changed network. Press Check again."); });
   }
   const h = location.hash.slice(1);
   if (isAddr(h)) { el("addr").value = h; check(); }
