@@ -6,9 +6,39 @@ Page: **https://araxis33.github.io/shield/**
 
 Aave V4 on Base lets people borrow USDC against tokenized stocks (the Coinbase Equities Hub: AAPLc, AMZNc, GOOGLc, METAc, MSFTc, NVDAc, TSLAc, SPCXc). The stock price feeds stop over the weekend and on US holidays, then print the move all at once. A loan that looked safe on Friday can open below health factor 1 on Monday, and a liquidator takes collateral in that same block.
 
-## Automatic protection (live on Base)
+## v2: a vault and a personal timer for any borrower (live on Base and Reactive mainnet)
 
-Today this runs as a pilot: one borrower, one vault, NVDAc as collateral and USDC as debt.
+**Live since 7 Dec 2026. Not audited. Use small amounts.** Open the [page](https://araxis33.github.io/shield/) or the [same page on deftools.xyz](https://deftools.xyz/shield.html), connect the borrower's wallet and press **Protect my loan**.
+
+One transaction to `ShieldFactory.create` does all of it: it deploys the borrower's own `ShieldVault` with the rule and the USDC reserve, keeps a small ETH reserve in the vault for Reactive callbacks, buys REACT on Base through KyberSwap and bridges it to the vault's own timer address on Reactive. `ShieldTimerHub` on Reactive hears `VaultCreated` and deploys that `ShieldTimer` as a minimal clone (`CREATE2`, address known before deployment). The timer subscribes to Reactive's cron and asks only its own vault to check: every 10 minutes inside the weekend window (Fri 20:00 – Mon 01:30 UTC), once an hour otherwise. The vault logic (stress price, repay, limits) is the one described below for the pilot.
+
+The page then works as a control panel for that vault: reserve, ETH for checks, REACT on the timer, **Change the rule**, add USDC, top up checks or the timer, pause / resume, and **Stop all**, which turns protection off and returns the USDC reserve and the ETH to the borrower in the same transaction. The timer sees the vault retire and bridges its REACT home by itself, keeping 0.1 REACT for its last fees. If that return fails, the borrower (or a withdrawer address set from Base, for smart wallets) can take the REACT out on Reactive.
+
+| Contract | Chain | Address | Sourcify verification |
+|---|---|---|---|
+| `ShieldFactory` | Base 8453 | `0xDD3FE2AC438EC2ba4146cFB95D855C36298af11D` | [Match](https://repo.sourcify.dev/8453/0xDD3FE2AC438EC2ba4146cFB95D855C36298af11D) |
+| `ShieldVault` (first v2 vault) | Base 8453 | `0x7Cba8Ba143afF5e758676Ac179DfD12f35cfa503` | [Match](https://repo.sourcify.dev/8453/0x7Cba8Ba143afF5e758676Ac179DfD12f35cfa503) |
+| `ShieldTimerHub` | Reactive 1597 | `0x70481F35b7B889188772439deA06724f596ccd89` | [Exact match](https://repo.sourcify.dev/1597/0x70481F35b7B889188772439deA06724f596ccd89) |
+| `ShieldTimer` implementation | Reactive 1597 | `0x3D31d2f483210C2F18C5bF5C63847A97Cffe6b57` | [Exact match](https://repo.sourcify.dev/1597/0x3D31d2f483210C2F18C5bF5C63847A97Cffe6b57) |
+
+Deployments: [ShieldFactory on Base](https://basescan.org/tx/0xb16986f1d16203298f7c7f74b120ff49b83604f680adad83e67996c3ef4291a6), [ShieldTimerHub on Reactive](https://reactscan.net/tx/0x00c867c856700c417c364d8c7b13ba358e4282bf5426e2ee83952e647803d386) (the hub deploys the `ShieldTimer` implementation in the same transaction). Every timer is a 45-byte clone of that implementation.
+
+**Full loop on mainnet, 7 Dec 2026 (UTC).** The first v2 vault protected the same NVDAc loan as the pilot. Every row is a Base transaction on that vault.
+
+| Time (UTC) | What happened | Transaction |
+|---|---|---|
+| 17:24:10 | The borrower signed `create`: a vault with a 2 USDC reserve and the pilot rule (trigger 1.70, target 2.20); REACT bought and bridged to timer `0x7d2354ef80e0c2D4c285b93b52c9826aF25fA191` on Reactive. | [create](https://basescan.org/tx/0xe68431d444512797ca9669027560473b36de2840216551c66189823edd082427) |
+| 17:25:32 | First check from the timer, 82 s later, through the Reactive callback proxy: the loan was healthy, the vault logged `Skipped(Healthy)` and spent nothing. | [check](https://basescan.org/tx/0xebd2b93901d55f808f86d22254f64ee4476c160019dec188200e8641bf5f1fae) |
+| 18:22:54 | To see a real repay, the borrower raised the rule to trigger 1.95, target 2.90. | [activate](https://basescan.org/tx/0xc8f5b9048dcd030818d549355f20b685a26b6b5fe27310cefca74e761c42e65f) |
+| 18:31:53 | **Automatic repay.** The timer woke the vault; the vault repaid 1.092181 USDC of the borrower's debt from the reserve. `Protected`: stressed health factor 1.9055 before, 2.8999 after. No manual call. | [repay](https://basescan.org/tx/0x46a15d2104bef7b2d7fcfc5bf857717bc9869cc721580351376cd06016253bad) |
+| 18:35 – 18:39 | Rule back to 1.70 / 2.20, 2 USDC added to the reserve, budget set to the whole reserve (2.907819 USDC). | [activate](https://basescan.org/tx/0xd8575bfc334e0442c8dfab56ab4ebee9c479792c40dd4df7bfe025510ba2e2a6), [deposit](https://basescan.org/tx/0xcfd30292e6787e71651e76742e3b08178fa022a37493aa0dde74020283996fe5), [activate](https://basescan.org/tx/0x8d7447a32fc60275dfb8aa4dab2ad7a88015064b7d384007f051b278bf59ee82) |
+| 18:41:26 | **Stop all.** One `stopAndWithdraw`: protection off, 2.907819 USDC and 0.000494 ETH back to the borrower, vault `Retired`; the timer then bridged its REACT back to the borrower. | [stop](https://basescan.org/tx/0xf0633a56e0d19b55aabeb4d037b72f4729695eb57e351f6906f08a9aedf4bd5c) |
+
+Tests: unit suites for the timer, hub, vault and the exits, plus fork tests of the factory on live Base contracts (vault and timer addresses predicted before deployment, REACT bridged to the timer's address). The deploy script was rehearsed on forks of Base and Reactive before mainnet.
+
+## Pilot (v1, first version)
+
+The first version runs as a pilot: one borrower, one vault, NVDAc as collateral and USDC as debt, with one Reactive contract deployed by hand.
 
 The borrower leaves a USDC reserve in their own `ShieldVault` (one vault per borrower) and signs a rule: trigger health factor (≥ 1), target above it (≤ 3), cooldown (≥ 15 min), an optional extra haircut on Aave's price while the market is closed (up to 20 %), a cap per repay, a separate cap for repays called for by the pool price alone, and a total budget the automaton may spend before the borrower signs again.
 
