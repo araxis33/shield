@@ -292,6 +292,7 @@ details > :not(summary) { margin: .75rem .85rem; }
   <p class="small dim" id="foot"></p>
 </div></footer>
 <script>@@JS@@</script>
+<!-- Cloudflare Web Analytics: page views and performance metrics, no cookies --><script defer src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "d66a3ce27f4e4b47bb1eb31a0e5fa912"}'></script>
 </body>
 </html>
 '''
