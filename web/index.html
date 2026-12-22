@@ -92,6 +92,7 @@ button.ghost:not(:disabled){border-color:var(--blue);color:var(--blue)}
     <div id="st-repay" class="status"></div>
   </section>
 
+  <p class="small warn" style="margin:12px 0">Shield has no special protection for US market holidays. It treats the market as closed only from Friday 20:00 to Monday 01:30 UTC. If the stock price feed it watches goes more than 2 hours without an update outside those hours, as can happen on a holiday like December 25, repays pause until the feed updates again or the weekend window starts. Before a holiday, consider repaying part of the loan yourself.</p>
   <section class="card" id="v2" hidden>
     <h2>Automatic protection</h2>
     <p class="small dim">Your own Shield vault on Base and your own timer on Reactive Network. The timer wakes the vault about every 15 minutes from Friday 20:00 to Monday 01:30 UTC, while Aave's stock prices stand still, and about hourly the rest of the week; when your health factor under stress is below your trigger, the vault repays your Aave USDC debt from the reserve you leave in it, within your rule and budget. Only those repays and you can move that reserve, and you can stop and take it back at any time.</p>
