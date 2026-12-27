@@ -870,6 +870,7 @@ button.ghost:not(:disabled){border-color:var(--blue);color:var(--blue)}
         (a.reserve < MIN_REPAY ? ' <span class="warn">' + esc("The reserve is under the 1.00 USDC smallest repay: add USDC.") + "</span>" : "") +
         (!left && a.eth < 100000000000000n ? ' <span class="warn">' + esc("Little ETH left for checks: top it up.") + "</span>" : "") +
         (!left && a.active && a.budget < MIN_REPAY ? ' <span class="warn">' + esc("The budget is spent: no more repays until you press Keep protection on with the whole reserve.") + "</span>" : "") +
+        (!left ? ' <span class="warn">' + esc("Add USDC only with the Add to reserve button: USDC sent straight to the vault address can never be taken out.") + "</span>" : "") +
         ' <a href="https://basescan.org/address/' + a.vault + '#events" target="_blank" rel="noopener">Every check and repay on Basescan</a>.';
       el("vb4").textContent = a.active ? "Pause" : "Resume";
       if (left) {
